@@ -231,7 +231,7 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.close_tab(tab_id, window, cx);
+                                        this.request_close_tab(tab_id, window, cx);
                                     }),
                                 )
                                 .child("×"),
@@ -274,6 +274,42 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                 }),
         )
         .child(
+            // Command Palette button (⌘P).
+            div()
+                .id("open-command-palette-btn")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .flex_shrink_0()
+                .text_xs()
+                .bg(if app.palette_open {
+                    Theme::surface_active()
+                } else {
+                    Theme::chrome_bg()
+                })
+                .text_color(if app.palette_open {
+                    Theme::accent()
+                } else {
+                    Theme::text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(Theme::surface_active())
+                        .text_color(Theme::text_primary())
+                })
+                .tooltip(Tooltip::with_shortcut("Command Palette", "⌘P"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_command_palette(window, cx);
+                    }),
+                )
+                .child("⌘"),
+        )
+        .child(
             // Right-hand workflow drawer toggle button (⌘⇧L).
             div()
                 .id("toggle-workflow-drawer-btn")
@@ -308,5 +344,41 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                     }),
                 )
                 .child("☑"),
+        )
+        .child(
+            // Preferences button (⌘,).
+            div()
+                .id("open-preferences-btn")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .flex_shrink_0()
+                .text_xs()
+                .bg(if app.preferences_open {
+                    Theme::surface_active()
+                } else {
+                    Theme::chrome_bg()
+                })
+                .text_color(if app.preferences_open {
+                    Theme::accent()
+                } else {
+                    Theme::text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(Theme::surface_active())
+                        .text_color(Theme::text_primary())
+                })
+                .tooltip(Tooltip::with_shortcut("Preferences", "⌘,"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.toggle_preferences(window, cx);
+                    }),
+                )
+                .child("⚙"),
         )
 }

@@ -9,6 +9,7 @@
 //!    selection highlight ranges, and cursor position — then paint each row in a
 //!    single GPU `shape_line` call with batched `TextRun` spans.
 
+use std::process::Command;
 use std::sync::Arc;
 
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -67,6 +68,7 @@ pub struct TerminalView {
     font_family: SharedString,
     font_size: Pixels,
     metrics: Arc<parking_lot::Mutex<TerminalMetrics>>,
+    option_click_moves_cursor: bool,
     is_selecting: bool,
     scroll_accumulator: f32,
 }
@@ -80,9 +82,29 @@ impl TerminalView {
             font_family,
             font_size: px(DEFAULT_FONT_SIZE),
             metrics: Arc::new(parking_lot::Mutex::new(TerminalMetrics::default())),
+            option_click_moves_cursor: true,
             is_selecting: false,
             scroll_accumulator: 0.0,
         }
+    }
+
+    /// Updates live display and interaction preferences for this terminal view.
+    pub fn apply_preferences(
+        &mut self,
+        font_family: &str,
+        font_size: f32,
+        option_click_moves_cursor: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved_family = if font_family.trim().is_empty() {
+            default_mono_font().to_string()
+        } else {
+            font_family.trim().to_string()
+        };
+        self.font_family = SharedString::from(resolved_family);
+        self.font_size = px(font_size.clamp(9.0, 28.0));
+        self.option_click_moves_cursor = option_click_moves_cursor;
+        cx.notify();
     }
 
     #[allow(dead_code)]
@@ -125,6 +147,23 @@ impl TerminalView {
         window.focus(&self.focus_handle, cx);
         if event.button == MouseButton::Left {
             let (col, row, side) = self.mouse_to_cell(event.position);
+
+            // Cmd+Click opens any http(s) URL under the cursor in the default browser.
+            if event.modifiers.platform {
+                if let Some(url) = self.session.url_at_cell(col, row) {
+                    open_external_url(&url);
+                    return;
+                }
+            }
+
+            // Option+Click repositions the shell cursor (matching macOS Terminal.app).
+            if event.modifiers.alt && self.option_click_moves_cursor {
+                self.session.clear_selection();
+                self.session.option_click_move_cursor(col, row);
+                cx.notify();
+                return;
+            }
+
             let kind = match event.click_count {
                 2 => SelectionType::Semantic,
                 3 => SelectionType::Lines,
@@ -612,4 +651,13 @@ fn default_mono_font() -> &'static str {
     {
         "DejaVu Sans Mono"
     }
+}
+
+/// Opens an `http://` or `https://` URL in the OS default browser.
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(url).spawn();
 }

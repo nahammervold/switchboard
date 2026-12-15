@@ -16,6 +16,7 @@ Switchboard enforces one simple layout rule: **workspaces in the sidebar, tabs a
 - **Live Git Context Badges**: Polls Git branch and dirty state (`main*`, detached `@hash`) in the background (with `--no-optional-locks`) and displays it in both the workspace sidebar and bottom status bar.
 - **Zsh Shell Integration**: Includes `Scripts/shell-integration.zsh` for instant `OSC 7` working-directory updates and automatic `OSC 9` completion alerts for long-running commands.
 - **Per-Tab Workflow & Checklist Drawer (`⌘⇧L`)**: Collapsible right-hand rail per tab with checkable & runnable steps, Paste Only vs. Run Immediately modes (per-step or workflow default), `⌘⇧R` run-next-step, tab progress pills, inline step creation, and editable TOML configs (`workflows.toml` global + `.switchboard/workflows.toml` per-repo overrides that auto-reload on save).
+- **Command Palette & Preferences (`⌘P` / `⌘,`)**: Fuzzy switcher for workspaces, tabs, workflow templates, and actions; live-updating `preferences.json` UI for color themes (`Obsidian`, `Nord`, `Tokyo Night`, `Catppuccin`, `Daylight`), font family/size, default shell override, `⌥+Click` shell cursor repositioning (matching macOS Terminal.app), `⌘+Click` URL opening, and busy-tab close confirmation.
 - **Native macOS `.app` Bundling**: Includes a helper script (`Scripts/bundle-macos.sh`) to generate `AppIcon.icns` from `assets/AppIcon.png` and package a standalone `Switchboard.app` with native menus, Dock icon, and `⌘` shortcuts.
 
 ---
@@ -34,6 +35,10 @@ Switchboard enforces one simple layout rule: **workspaces in the sidebar, tabs a
 | `⌘B` | Toggle Workspace Sidebar |
 | `⌘⇧L` | Toggle Per-Tab Workflow Drawer |
 | `⌘⇧R` | Run / Paste Next Workflow Step |
+| `⌘P` / `⌘⇧P` | Open Fuzzy Command Palette |
+| `⌘,` | Open Preferences |
+| `⌘+Click` | Open `http://` or `https://` URL under cursor |
+| `⌥+Click` | Reposition shell cursor at clicked column (Terminal.app behavior) |
 | `⌘C` / `⌘V` | Copy selection / Paste clipboard |
 | `⌘K` | Clear terminal scrollback |
 | `⌘Q` | Quit Switchboard |
@@ -160,21 +165,16 @@ switchboard/
     │   ├── context_monitor.rs # Background Git status inspection (--porcelain=v2)
     │   ├── notifications.rs   # Native desktop notifications with per-tab throttling
     │   ├── persistence.rs     # Atomic JSON save/load for session.json
-    │   ├── platform.rs        # OS-specific CWD lookup & coding-agent resume detection
+    │   ├── platform.rs        # OS-specific CWD lookup, busy-tab check, & agent resume
+    │   ├── preferences.rs     # Atomic JSON save/load for preferences.json
     │   └── workflows.rs       # Global & repo workflows.toml loader, merger, and saver
     └── ui/
+        ├── command_palette.rs # Fuzzy Command Palette modal (⌘P)
         ├── main_window.rs     # Root window state, drag-and-drop, rename, event loop
+        ├── preferences_modal.rs # Preferences modal (⌘,) & busy-tab close confirm dialog
         ├── sidebar.rs         # Workspace list, unread alerts, shortcut hints
         ├── tab_bar.rs         # Top tab strip, workflow progress pills & toggles
         ├── workflow_drawer.rs # Collapsible right-hand per-tab workflow & template drawer
         ├── status_bar.rs      # Bottom strip (workspace, CWD, grid size, alerts)
         └── tooltip.rs         # Hover tooltips with shortcut badges
 ```
-
----
-
-## Roadmap
-
-Planned features next up for Switchboard:
-
-- **Command Palette & Preferences**: Fuzzy workspace/tab/template switcher, `preferences.json` UI (font, theme, default shell), `⌘+Click` URL opening, and busy-tab close confirmation.

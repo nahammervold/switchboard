@@ -106,6 +106,64 @@ pub fn active_agent_resume_commands(_shell_pids: &[u32]) -> HashMap<u32, String>
     HashMap::new()
 }
 
+/// Returns a short description of an active child process running under `shell_pid`,
+/// or `None` if the shell is idle at its prompt.
+///
+/// Used by Switchboard's busy-tab close confirmation before terminating a tab.
+#[cfg(unix)]
+pub fn foreground_child_command(shell_pid: u32) -> Option<String> {
+    use std::process::Command;
+
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,args="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    find_busy_child_in_ps(shell_pid, &stdout)
+}
+
+#[cfg(not(unix))]
+pub fn foreground_child_command(_shell_pid: u32) -> Option<String> {
+    None
+}
+
+/// Extracts a concise command label for the first active child process of `shell_pid`
+/// from `ps -axo pid=,ppid=,args=` output.
+#[cfg(unix)]
+pub(crate) fn find_busy_child_in_ps(shell_pid: u32, ps_output: &str) -> Option<String> {
+    for line in ps_output.lines() {
+        if let Some((pid, ppid, args)) = parse_ps_line(line)
+            && ppid == shell_pid
+            && pid != shell_pid
+        {
+            let trimmed = args.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Show basename of the executable plus its first arguments for readability.
+            let mut parts = trimmed.split_whitespace();
+            let exe = parts.next().map(basename).unwrap_or(trimmed);
+            let rest: Vec<&str> = parts.collect();
+            let summary = if rest.is_empty() {
+                exe.to_string()
+            } else {
+                format!("{exe} {}", rest.join(" "))
+            };
+            const MAX_LEN: usize = 52;
+            if summary.chars().count() > MAX_LEN {
+                let clipped: String = summary.chars().take(MAX_LEN - 1).collect();
+                return Some(format!("{clipped}…"));
+            }
+            return Some(summary);
+        }
+    }
+    None
+}
+
 /// Parses a single line of `ps -axo pid=,ppid=,args=` into `(pid, ppid, args)`.
 #[cfg(unix)]
 fn parse_ps_line(line: &str) -> Option<(u32, u32, &str)> {
@@ -396,5 +454,20 @@ mod tests {
             Some("codex resume --last".to_string())
         );
         assert_eq!(build_agent_resume_command("zsh -l"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_busy_child_process_for_shell() {
+        let ps = "\
+  100     1 /bin/zsh -l
+  205   100 /usr/local/bin/cargo test --all
+  300     1 /bin/zsh -l
+";
+        assert_eq!(
+            find_busy_child_in_ps(100, ps).as_deref(),
+            Some("cargo test --all")
+        );
+        assert_eq!(find_busy_child_in_ps(300, ps), None);
     }
 }

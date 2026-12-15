@@ -292,7 +292,8 @@ pub fn open_config_in_editor(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{StepExecutionMode, WorkflowTemplateStep};
+    use crate::models::StepExecutionMode;
+    use crate::models::workflow::WorkflowTemplateStep;
 
     #[test]
     fn parses_starter_workflows_toml() {

@@ -18,6 +18,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use parking_lot::Mutex;
@@ -127,6 +128,7 @@ impl TerminalSession {
     pub fn spawn(
         tab_id: TabId,
         cwd: Option<PathBuf>,
+        shell_override: Option<&str>,
         initial_cols: usize,
         initial_rows: usize,
         events_tx: flume::Sender<TerminalEvent>,
@@ -142,7 +144,11 @@ impl TerminalSession {
             })
             .map_err(|e| format!("Failed to open PTY: {e}"))?;
 
-        let shell = detect_shell();
+        let shell = shell_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(detect_shell);
         let mut cmd = CommandBuilder::new(&shell);
         // Spawn as a login shell on Unix so PATH, Homebrew, and user rc files load cleanly.
         #[cfg(unix)]
@@ -362,6 +368,188 @@ impl TerminalSession {
     pub fn selected_text(&self) -> Option<String> {
         self.term.lock().selection_to_string()
     }
+
+    /// Moves the shell cursor to `(click_col, click_row)` by sending Left/Right arrow keys,
+    /// matching macOS Terminal.app Option+Click behavior.
+    ///
+    /// Only activates in normal shell mode when scrolled to the live bottom prompt and
+    /// clicking on the cursor's current (possibly soft-wrapped) command line.
+    pub fn option_click_move_cursor(&self, click_col: usize, click_row: usize) -> bool {
+        let bytes = {
+            let term = self.term.lock();
+            let mode = *term.mode();
+            if mode.contains(TermMode::ALT_SCREEN) || mode.contains(TermMode::MOUSE_MODE) {
+                return false;
+            }
+            let grid = term.grid();
+            if grid.display_offset() > 0 {
+                return false;
+            }
+
+            let cols = grid.columns();
+            let cursor = grid.cursor.point;
+            if cursor.line.0 < 0 {
+                return false;
+            }
+            let cursor_row = cursor.line.0 as usize;
+            let cursor_col = cursor.column.0;
+
+            let wrapped_between = if click_row == cursor_row {
+                true
+            } else {
+                let start = click_row.min(cursor_row);
+                let end = click_row.max(cursor_row);
+                (start..end).all(|r| {
+                    grid[Line(r as i32)][Column(cols.saturating_sub(1))]
+                        .flags
+                        .contains(Flags::WRAPLINE)
+                })
+            };
+
+            encode_option_click_arrows(
+                cursor_col,
+                cursor_row,
+                click_col,
+                click_row,
+                cols,
+                wrapped_between,
+                mode.contains(TermMode::APP_CURSOR),
+            )
+        };
+
+        if let Some(seq) = bytes {
+            self.write_bytes(&seq);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Extracts an `http://` or `https://` URL under viewport cell `(col, row)`,
+    /// joining soft-wrapped grid lines if the URL spans multiple rows.
+    pub fn url_at_cell(&self, col: usize, row: usize) -> Option<String> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let cols = grid.columns();
+        let display_offset = grid.display_offset() as i32;
+        let top_line = -(grid.history_size() as i32);
+        let bottom_line = (grid.screen_lines() as i32) - 1;
+        let target_line = row as i32 - display_offset;
+
+        if target_line < top_line || target_line > bottom_line || cols == 0 {
+            return None;
+        }
+
+        // Walk upward to the start of the soft-wrapped logical line.
+        let mut start_line = target_line;
+        while start_line > top_line {
+            let prev = start_line - 1;
+            if grid[Line(prev)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+            {
+                start_line = prev;
+            } else {
+                break;
+            }
+        }
+
+        // Walk downward to the end of the soft-wrapped logical line.
+        let mut end_line = target_line;
+        while end_line < bottom_line {
+            if grid[Line(end_line)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+            {
+                end_line += 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut logical = String::new();
+        let mut target_char_offset = 0usize;
+        for line_idx in start_line..=end_line {
+            let grid_row = &grid[Line(line_idx)];
+            for c in 0..cols {
+                if line_idx == target_line && c == col {
+                    target_char_offset = logical.chars().count();
+                }
+                let cell = &grid_row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                logical.push(ch);
+            }
+        }
+
+        extract_url_at_offset(&logical, target_char_offset)
+    }
+}
+
+/// Encodes Left/Right arrow escape sequences to move the cursor from `(cursor_col, cursor_row)`
+/// to `(click_col, click_row)`. Returns `None` if no movement is needed or lines aren't wrapped.
+pub(crate) fn encode_option_click_arrows(
+    cursor_col: usize,
+    cursor_row: usize,
+    click_col: usize,
+    click_row: usize,
+    cols: usize,
+    wrapped_between: bool,
+    app_cursor: bool,
+) -> Option<Vec<u8>> {
+    if !wrapped_between || cols == 0 {
+        return None;
+    }
+    let delta =
+        (click_row as isize - cursor_row as isize) * (cols as isize) + (click_col as isize - cursor_col as isize);
+    if delta == 0 {
+        return None;
+    }
+    let count = delta.unsigned_abs().min(500);
+    let seq: &[u8] = match (delta > 0, app_cursor) {
+        (true, false) => b"\x1b[C",
+        (true, true) => b"\x1bOC",
+        (false, false) => b"\x1b[D",
+        (false, true) => b"\x1bOD",
+    };
+    let mut out = Vec::with_capacity(count * seq.len());
+    for _ in 0..count {
+        out.extend_from_slice(seq);
+    }
+    Some(out)
+}
+
+/// Finds an `http://` or `https://` URL spanning `char_offset` inside `line`,
+/// trimming common trailing punctuation.
+pub(crate) fn extract_url_at_offset(line: &str, char_offset: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if char_offset >= chars.len() || chars[char_offset].is_whitespace() {
+        return None;
+    }
+
+    let mut start = char_offset;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    let mut end = char_offset + 1;
+    while end < chars.len() && !chars[end].is_whitespace() {
+        end += 1;
+    }
+
+    let token: String = chars[start..end].iter().collect();
+    let trimmed_start = token.trim_start_matches(|c: char| matches!(c, '(' | '[' | '{' | '<' | '\'' | '"'));
+    let url = trimmed_start.trim_end_matches(|c: char| {
+        matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '\'' | '"')
+    });
+
+    if url.starts_with("https://") || url.starts_with("http://") {
+        if url.len() > "http://".len() {
+            return Some(url.to_string());
+        }
+    }
+    None
 }
 
 impl Drop for TerminalSession {
@@ -391,4 +579,49 @@ pub fn default_shell_name() -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("shell")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_option_click_left_and_right_arrows() {
+        assert_eq!(
+            encode_option_click_arrows(10, 5, 7, 5, 80, true, false),
+            Some(b"\x1b[D\x1b[D\x1b[D".to_vec())
+        );
+        assert_eq!(
+            encode_option_click_arrows(10, 5, 12, 5, 80, true, true),
+            Some(b"\x1bOC\x1bOC".to_vec())
+        );
+        assert_eq!(
+            encode_option_click_arrows(10, 5, 10, 5, 80, true, false),
+            None
+        );
+        // Wrapped multi-line command: row 5 col 78 -> row 6 col 2 = +4 columns on 80-col terminal.
+        assert_eq!(
+            encode_option_click_arrows(78, 5, 2, 6, 80, true, false),
+            Some(b"\x1b[C\x1b[C\x1b[C\x1b[C".to_vec())
+        );
+        // Unwrapped line click should not emit arrows.
+        assert_eq!(
+            encode_option_click_arrows(10, 5, 10, 2, 80, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_urls_and_trims_surrounding_punctuation() {
+        let line = "See (https://github.com/nahammervold/switchboard.) for details!";
+        assert_eq!(
+            extract_url_at_offset(line, 12).as_deref(),
+            Some("https://github.com/nahammervold/switchboard")
+        );
+        assert_eq!(extract_url_at_offset(line, 1), None);
+        assert_eq!(
+            extract_url_at_offset("http://localhost:3000/api?x=1,", 10).as_deref(),
+            Some("http://localhost:3000/api?x=1")
+        );
+    }
 }

@@ -22,7 +22,7 @@ use crate::actions::{
     CloseTab, JumpToUnread, NewTab, NewWorkspace, NextTab, NextWorkspace, PrevTab, PrevWorkspace,
     Quit, RunNextWorkflowStep, SwitchWorkspace1, SwitchWorkspace2, SwitchWorkspace3,
     SwitchWorkspace4, SwitchWorkspace5, SwitchWorkspace6, SwitchWorkspace7, SwitchWorkspace8,
-    SwitchWorkspace9, ToggleSidebar, ToggleWorkflowDrawer,
+    SwitchWorkspace9, ToggleCommandPalette, TogglePreferences, ToggleSidebar, ToggleWorkflowDrawer,
 };
 use crate::models::{
     GitStatus, LoadedWorkflowTemplate, StepExecutionMode, TabId, TabMetadata, TabWorkflow,
@@ -35,10 +35,15 @@ use crate::services::persistence::{
     self, SavedSession, SavedTab, SavedWorkspace, SavedWorkspaceGroup,
 };
 use crate::services::platform;
+use crate::services::preferences::{self, AppPreferences};
 use crate::services::workflows;
 use crate::terminal::session::default_shell_name;
 use crate::terminal::{TerminalEvent, TerminalSession, TerminalView};
-use crate::theme::Theme;
+use crate::theme::{Theme, ThemePreset};
+use crate::ui::command_palette::{PaletteAction, build_palette_items, render_command_palette};
+use crate::ui::preferences_modal::{
+    PendingCloseTab, PreferencesField, render_close_confirm_modal, render_preferences_modal,
+};
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::status_bar::render_status_bar;
 use crate::ui::tab_bar::render_tab_bar;
@@ -136,6 +141,19 @@ pub struct SwitchboardWindow {
     pub rename_selected_all: bool,
     pub rename_focus: FocusHandle,
     pending_rename_focus: bool,
+    pub preferences: AppPreferences,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_selected: usize,
+    pub palette_focus: FocusHandle,
+    pending_palette_focus: bool,
+    pub preferences_open: bool,
+    pub preferences_field: Option<PreferencesField>,
+    pub preferences_focus: FocusHandle,
+    pending_preferences_focus: bool,
+    pub pending_close_tab: Option<PendingCloseTab>,
+    pub confirm_focus: FocusHandle,
+    pending_confirm_focus: bool,
     restore_grace_until: HashMap<TabId, Instant>,
     workspace_counter: usize,
     unread_queue: VecDeque<TabId>,
@@ -148,6 +166,8 @@ pub struct SwitchboardWindow {
 impl SwitchboardWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (events_tx, events_rx) = flume::unbounded::<TerminalEvent>();
+        let loaded_prefs = preferences::load_preferences();
+        Theme::set_preset(loaded_prefs.theme);
 
         let mut this = Self {
             groups: Vec::new(),
@@ -176,6 +196,19 @@ impl SwitchboardWindow {
             rename_selected_all: false,
             rename_focus: cx.focus_handle(),
             pending_rename_focus: false,
+            preferences: loaded_prefs,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_focus: cx.focus_handle(),
+            pending_palette_focus: false,
+            preferences_open: false,
+            preferences_field: None,
+            preferences_focus: cx.focus_handle(),
+            pending_preferences_focus: false,
+            pending_close_tab: None,
+            confirm_focus: cx.focus_handle(),
+            pending_confirm_focus: false,
             restore_grace_until: HashMap::new(),
             workspace_counter: 0,
             unread_queue: VecDeque::new(),
@@ -1145,10 +1178,25 @@ impl SwitchboardWindow {
         meta.resume_command = resume_command.clone();
         meta.workflow = workflow;
 
-        match TerminalSession::spawn(tab_id, cwd, 100, 32, self.events_tx.clone()) {
+        let shell_override = self.preferences.shell_override().map(ToOwned::to_owned);
+        match TerminalSession::spawn(
+            tab_id,
+            cwd,
+            shell_override.as_deref(),
+            100,
+            32,
+            self.events_tx.clone(),
+        ) {
             Ok(session) => {
                 let session = Arc::new(session);
-                let view = cx.new(|cx| TerminalView::new(Arc::clone(&session), cx));
+                let font_family = self.preferences.font_family.clone();
+                let font_size = self.preferences.font_size;
+                let option_click = self.preferences.option_click_moves_cursor;
+                let view = cx.new(|cx| {
+                    let mut v = TerminalView::new(Arc::clone(&session), cx);
+                    v.apply_preferences(&font_family, font_size, option_click, cx);
+                    v
+                });
 
                 if let Some(cmd) = resume_command {
                     self.restore_grace_until
@@ -1186,13 +1234,34 @@ impl SwitchboardWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let meta = TabMetadata::new(default_shell_name(), cwd.clone());
+        let shell_override = self.preferences.shell_override().map(ToOwned::to_owned);
+        let initial_title = shell_override
+            .as_deref()
+            .and_then(|s| std::path::Path::new(s).file_name().and_then(|n| n.to_str()))
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(default_shell_name);
+        let meta = TabMetadata::new(initial_title, cwd.clone());
         let tab_id = meta.id;
 
-        match TerminalSession::spawn(tab_id, cwd, 100, 32, self.events_tx.clone()) {
+        match TerminalSession::spawn(
+            tab_id,
+            cwd,
+            shell_override.as_deref(),
+            100,
+            32,
+            self.events_tx.clone(),
+        ) {
             Ok(session) => {
                 let session = Arc::new(session);
-                let view = cx.new(|cx| TerminalView::new(Arc::clone(&session), cx));
+                let font_family = self.preferences.font_family.clone();
+                let font_size = self.preferences.font_size;
+                let option_click = self.preferences.option_click_moves_cursor;
+                let view = cx.new(|cx| {
+                    let mut v = TerminalView::new(Arc::clone(&session), cx);
+                    v.apply_preferences(&font_family, font_size, option_click, cx);
+                    v
+                });
                 let focus_handle = view.read(cx).focus_handle(cx);
 
                 self.tab_meta.insert(tab_id, meta);
@@ -1285,6 +1354,456 @@ impl SwitchboardWindow {
         self.restore_grace_until.remove(&tab_id);
         self.notification_throttler.remove(tab_id);
         self.unread_queue.retain(|&id| id != tab_id);
+    }
+
+    /// Closes `tab_id` immediately if idle (or confirmation is disabled), otherwise opens
+    /// a busy-tab confirmation dialog showing the running child process.
+    pub fn request_close_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preferences.confirm_close_busy_tab {
+            let is_exited = self
+                .tab_meta
+                .get(&tab_id)
+                .map(|m| m.exited)
+                .unwrap_or(false);
+            if !is_exited
+                && let Some(pid) = self.tab_sessions.get(&tab_id).and_then(|s| s.child_pid())
+                && let Some(process_name) = platform::foreground_child_command(pid)
+            {
+                let tab_title = self
+                    .tab_meta
+                    .get(&tab_id)
+                    .map(|m| m.title.clone())
+                    .unwrap_or_else(|| "Terminal".to_string());
+                self.palette_open = false;
+                self.preferences_open = false;
+                self.pending_close_tab = Some(PendingCloseTab {
+                    tab_id,
+                    tab_title,
+                    process_name,
+                });
+                self.pending_confirm_focus = true;
+                window.focus(&self.confirm_focus, cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.close_tab(tab_id, window, cx);
+    }
+
+    /// Force-closes the tab awaiting busy-tab confirmation.
+    pub fn confirm_close_pending_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_close_tab.take() {
+            self.close_tab(pending.tab_id, window, cx);
+        }
+    }
+
+    /// Dismisses the busy-tab close confirmation dialog and restores terminal focus.
+    pub fn cancel_close_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close_tab.take().is_some() {
+            if let Some(tab_id) = self.active_tab_id() {
+                self.focus_tab(tab_id, window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Handles Enter (confirm close) and Escape (cancel) inside the busy-tab dialog.
+    pub fn handle_close_confirm_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_close_tab.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+        match event.keystroke.key.as_str() {
+            "enter" => self.confirm_close_pending_tab(window, cx),
+            "escape" => self.cancel_close_confirmation(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Opens or closes the fuzzy Command Palette (`⌘P`).
+    pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.close_command_palette(window, cx);
+            return;
+        }
+        self.commit_rename(window, cx);
+        self.preferences_open = false;
+        self.pending_close_tab = None;
+        self.reload_workflow_configs(cx);
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.pending_palette_focus = true;
+        window.focus(&self.palette_focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the Command Palette and returns keyboard focus to the active terminal.
+    pub fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.palette_open = false;
+            self.palette_query.clear();
+            self.palette_selected = 0;
+            if let Some(tab_id) = self.active_tab_id() {
+                self.focus_tab(tab_id, window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Executes the selected Command Palette action and closes the palette.
+    pub fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+
+        match action {
+            PaletteAction::SelectWorkspace(ws_id) => self.select_workspace(ws_id, window, cx),
+            PaletteAction::SelectTab(tab_id) => self.select_tab(tab_id, window, cx),
+            PaletteAction::ApplyWorkflowTemplate(idx) => {
+                self.workflow_drawer_visible = true;
+                self.apply_workflow_template(idx, cx);
+                if let Some(tab_id) = self.active_tab_id() {
+                    self.focus_tab(tab_id, window, cx);
+                }
+            }
+            PaletteAction::NewWorkspace => self.create_workspace(None, window, cx),
+            PaletteAction::NewTab => self.create_tab_in_active_workspace(window, cx),
+            PaletteAction::ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.persist_session();
+                if let Some(tab_id) = self.active_tab_id() {
+                    self.focus_tab(tab_id, window, cx);
+                }
+            }
+            PaletteAction::ToggleWorkflowDrawer => {
+                self.toggle_workflow_drawer(cx);
+                if let Some(tab_id) = self.active_tab_id() {
+                    self.focus_tab(tab_id, window, cx);
+                }
+            }
+            PaletteAction::RunNextWorkflowStep => self.run_next_workflow_step(window, cx),
+            PaletteAction::JumpToUnread => self.jump_to_unread(window, cx),
+            PaletteAction::ClearScrollback => {
+                if let Some(tab_id) = self.active_tab_id() {
+                    if let Some(session) = self.tab_sessions.get(&tab_id) {
+                        session.clear_scrollback();
+                    }
+                    if let Some(view) = self.tab_views.get(&tab_id) {
+                        view.update(cx, |_, cx| cx.notify());
+                    }
+                    self.focus_tab(tab_id, window, cx);
+                }
+            }
+            PaletteAction::OpenPreferences => self.toggle_preferences(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Handles typing, arrow navigation, Enter, and Escape inside the Command Palette.
+    pub fn handle_palette_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.palette_open {
+            return;
+        }
+        cx.stop_propagation();
+
+        let ks = &event.keystroke;
+        let items = build_palette_items(self, &self.palette_query);
+        let len = items.len();
+
+        match ks.key.as_str() {
+            "escape" => {
+                self.close_command_palette(window, cx);
+                return;
+            }
+            "enter" => {
+                if let Some(item) = items.get(self.palette_selected.min(len.saturating_sub(1))) {
+                    self.execute_palette_action(item.action, window, cx);
+                } else {
+                    self.close_command_palette(window, cx);
+                }
+                return;
+            }
+            "down" => {
+                if len > 0 {
+                    self.palette_selected = (self.palette_selected + 1) % len;
+                    cx.notify();
+                }
+                return;
+            }
+            "up" => {
+                if len > 0 {
+                    self.palette_selected = (self.palette_selected + len - 1) % len;
+                    cx.notify();
+                }
+                return;
+            }
+            "n" if ks.modifiers.control => {
+                if len > 0 {
+                    self.palette_selected = (self.palette_selected + 1) % len;
+                    cx.notify();
+                }
+                return;
+            }
+            "p" if ks.modifiers.control => {
+                if len > 0 {
+                    self.palette_selected = (self.palette_selected + len - 1) % len;
+                    cx.notify();
+                }
+                return;
+            }
+            "backspace" => {
+                if ks.modifiers.platform {
+                    self.palette_query.clear();
+                } else {
+                    self.palette_query.pop();
+                }
+                self.palette_selected = 0;
+                cx.notify();
+                return;
+            }
+            "space" if !ks.modifiers.platform && !ks.modifiers.control => {
+                self.palette_query.push(' ');
+                self.palette_selected = 0;
+                cx.notify();
+                return;
+            }
+            "v" if ks.modifiers.platform => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let single_line: String =
+                        text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    self.palette_query.push_str(&single_line);
+                    self.palette_selected = 0;
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if !ks.modifiers.platform
+            && !ks.modifiers.control
+            && let Some(ch) = ks.key_char.as_deref().filter(|s| !s.is_empty())
+        {
+            self.palette_query.push_str(ch);
+            self.palette_selected = 0;
+            cx.notify();
+        }
+    }
+
+    /// Opens or closes the Preferences modal (`⌘,`).
+    pub fn toggle_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preferences_open {
+            self.close_preferences(window, cx);
+            return;
+        }
+        self.commit_rename(window, cx);
+        self.palette_open = false;
+        self.pending_close_tab = None;
+        self.preferences_open = true;
+        self.preferences_field = None;
+        self.pending_preferences_focus = true;
+        window.focus(&self.preferences_focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the Preferences modal and returns keyboard focus to the active terminal.
+    pub fn close_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preferences_open {
+            self.preferences_open = false;
+            self.preferences_field = None;
+            if let Some(tab_id) = self.active_tab_id() {
+                self.focus_tab(tab_id, window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Focuses a text input field inside the Preferences modal.
+    pub fn focus_preferences_field(
+        &mut self,
+        field: PreferencesField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences_field = Some(field);
+        window.focus(&self.preferences_focus, cx);
+        cx.notify();
+    }
+
+    /// Applies current preferences live to the global theme and every open `TerminalView`,
+    /// then persists `preferences.json`.
+    fn apply_and_persist_preferences(&mut self, cx: &mut Context<Self>) {
+        self.preferences = self.preferences.clone().normalized();
+        Theme::set_preset(self.preferences.theme);
+
+        let font_family = self.preferences.font_family.clone();
+        let font_size = self.preferences.font_size;
+        let option_click = self.preferences.option_click_moves_cursor;
+        for view in self.tab_views.values() {
+            view.update(cx, |v, cx| {
+                v.apply_preferences(&font_family, font_size, option_click, cx);
+            });
+        }
+
+        if let Err(err) = preferences::save_preferences(&self.preferences) {
+            eprintln!("[Switchboard] Failed to persist preferences: {err}");
+        }
+        cx.notify();
+    }
+
+    /// Switches the active color theme preset and persists preferences.
+    pub fn set_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        self.preferences.theme = preset;
+        self.apply_and_persist_preferences(cx);
+    }
+
+    /// Updates the terminal font family override and applies it live.
+    pub fn set_font_family(&mut self, family: String, cx: &mut Context<Self>) {
+        self.preferences.font_family = family;
+        self.apply_and_persist_preferences(cx);
+    }
+
+    /// Adjusts the terminal font size by `delta` points and applies it live.
+    pub fn adjust_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.preferences.font_size = (self.preferences.font_size + delta).clamp(9.0, 28.0);
+        self.apply_and_persist_preferences(cx);
+    }
+
+    /// Updates the default shell path used for newly created tabs.
+    pub fn set_default_shell(&mut self, shell: String, cx: &mut Context<Self>) {
+        self.preferences.default_shell = shell;
+        self.apply_and_persist_preferences(cx);
+    }
+
+    /// Toggles Option+Click shell cursor repositioning live across all tabs.
+    pub fn toggle_option_click_moves_cursor(&mut self, cx: &mut Context<Self>) {
+        self.preferences.option_click_moves_cursor = !self.preferences.option_click_moves_cursor;
+        self.apply_and_persist_preferences(cx);
+    }
+
+    /// Toggles busy-tab close confirmation.
+    pub fn toggle_confirm_close_busy_tab(&mut self, cx: &mut Context<Self>) {
+        self.preferences.confirm_close_busy_tab = !self.preferences.confirm_close_busy_tab;
+        self.apply_and_persist_preferences(cx);
+    }
+
+    /// Restores all preferences to factory defaults and applies them live.
+    pub fn reset_preferences(&mut self, cx: &mut Context<Self>) {
+        self.preferences = AppPreferences::default();
+        self.apply_and_persist_preferences(cx);
+    }
+
+    /// Handles Escape, Tab, typing, backspace, and paste inside the Preferences modal.
+    pub fn handle_preferences_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preferences_open {
+            return;
+        }
+        cx.stop_propagation();
+
+        let ks = &event.keystroke;
+        match ks.key.as_str() {
+            "escape" => {
+                self.close_preferences(window, cx);
+                return;
+            }
+            "tab" => {
+                self.preferences_field = match self.preferences_field {
+                    Some(PreferencesField::FontFamily) => Some(PreferencesField::DefaultShell),
+                    _ => Some(PreferencesField::FontFamily),
+                };
+                cx.notify();
+                return;
+            }
+            "enter" => {
+                self.preferences_field = None;
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(field) = self.preferences_field else {
+            return;
+        };
+
+        let mut modified = false;
+        match ks.key.as_str() {
+            "backspace" => {
+                let buf = match field {
+                    PreferencesField::FontFamily => &mut self.preferences.font_family,
+                    PreferencesField::DefaultShell => &mut self.preferences.default_shell,
+                };
+                if ks.modifiers.platform {
+                    buf.clear();
+                } else {
+                    buf.pop();
+                }
+                modified = true;
+            }
+            "space" if !ks.modifiers.platform && !ks.modifiers.control => {
+                let buf = match field {
+                    PreferencesField::FontFamily => &mut self.preferences.font_family,
+                    PreferencesField::DefaultShell => &mut self.preferences.default_shell,
+                };
+                buf.push(' ');
+                modified = true;
+            }
+            "v" if ks.modifiers.platform => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let single_line: String =
+                        text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    let buf = match field {
+                        PreferencesField::FontFamily => &mut self.preferences.font_family,
+                        PreferencesField::DefaultShell => &mut self.preferences.default_shell,
+                    };
+                    buf.push_str(&single_line);
+                    modified = true;
+                }
+            }
+            _ => {
+                if !ks.modifiers.platform
+                    && !ks.modifiers.control
+                    && let Some(ch) = ks.key_char.as_deref().filter(|s| !s.is_empty())
+                {
+                    let buf = match field {
+                        PreferencesField::FontFamily => &mut self.preferences.font_family,
+                        PreferencesField::DefaultShell => &mut self.preferences.default_shell,
+                    };
+                    buf.push_str(ch);
+                    modified = true;
+                }
+            }
+        }
+
+        if modified {
+            self.apply_and_persist_preferences(cx);
+        }
     }
 
     pub fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1954,6 +2473,18 @@ impl Render for SwitchboardWindow {
             self.pending_step_draft_focus = false;
             window.focus(&self.step_draft_focus, cx);
         }
+        if self.pending_palette_focus {
+            self.pending_palette_focus = false;
+            window.focus(&self.palette_focus, cx);
+        }
+        if self.pending_preferences_focus {
+            self.pending_preferences_focus = false;
+            window.focus(&self.preferences_focus, cx);
+        }
+        if self.pending_confirm_focus {
+            self.pending_confirm_focus = false;
+            window.focus(&self.confirm_focus, cx);
+        }
 
         let active_terminal = self
             .active_tab_id()
@@ -1961,6 +2492,7 @@ impl Render for SwitchboardWindow {
 
         div()
             .id("switchboard-root")
+            .relative()
             .flex()
             .flex_row()
             .size_full()
@@ -1976,7 +2508,7 @@ impl Render for SwitchboardWindow {
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(tab_id) = this.active_tab_id() {
-                    this.close_tab(tab_id, window, cx);
+                    this.request_close_tab(tab_id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
@@ -2032,6 +2564,12 @@ impl Render for SwitchboardWindow {
             .on_action(cx.listener(|this, _: &RunNextWorkflowStep, window, cx| {
                 this.run_next_workflow_step(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreferences, window, cx| {
+                this.toggle_preferences(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Quit, _window, cx| {
                 this.refresh_all_cwds_sync();
                 this.persist_session();
@@ -2068,5 +2606,14 @@ impl Render for SwitchboardWindow {
                     )
                     .child(render_status_bar(self)),
             )
+            .when(self.palette_open, |el| {
+                el.child(render_command_palette(self, cx))
+            })
+            .when(self.preferences_open, |el| {
+                el.child(render_preferences_modal(self, cx))
+            })
+            .when_some(self.pending_close_tab.clone(), |el, pending| {
+                el.child(render_close_confirm_modal(&pending, self, cx))
+            })
     }
 }

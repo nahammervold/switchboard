@@ -13,8 +13,8 @@ use gpui::{
 };
 
 use crate::actions::{
-    CloseTab, JumpToUnread, NewTab, NewWorkspace, Quit, RunNextWorkflowStep, ToggleSidebar,
-    ToggleWorkflowDrawer,
+    CloseTab, JumpToUnread, NewTab, NewWorkspace, Quit, RunNextWorkflowStep, ToggleCommandPalette,
+    TogglePreferences, ToggleSidebar, ToggleWorkflowDrawer,
 };
 use crate::ui::SwitchboardWindow;
 
@@ -26,12 +26,18 @@ fn main() {
         cx.set_menus(vec![
             Menu {
                 name: "Switchboard".into(),
-                items: vec![MenuItem::action("Quit Switchboard", Quit)],
+                items: vec![
+                    MenuItem::action("Preferences…", TogglePreferences),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit Switchboard", Quit),
+                ],
                 disabled: false,
             },
             Menu {
                 name: "Workspace".into(),
                 items: vec![
+                    MenuItem::action("Command Palette…", ToggleCommandPalette),
+                    MenuItem::separator(),
                     MenuItem::action("New Workspace", NewWorkspace),
                     MenuItem::action("New Terminal Tab", NewTab),
                     MenuItem::action("Close Tab", CloseTab),

@@ -12,7 +12,7 @@ pub use context::GitStatus;
 pub use tab::{TabId, TabMetadata};
 pub use workflow::{
     LoadedWorkflowTemplate, StepExecutionMode, TabWorkflow, WorkflowSource, WorkflowStep,
-    WorkflowStepId, WorkflowTemplate, WorkflowTemplateStep,
+    WorkflowStepId, WorkflowTemplate,
 };
 pub use workspace::{
     Workspace, WorkspaceColor, WorkspaceGroup, WorkspaceGroupId, WorkspaceIcon, WorkspaceId,

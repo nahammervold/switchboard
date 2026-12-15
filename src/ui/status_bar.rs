@@ -113,6 +113,6 @@ pub fn render_status_bar(app: &SwitchboardWindow) -> impl IntoElement {
                             .child(format!("● {unread_count} alert (⌘⇧U)")),
                     )
                 })
-                .child("⌘N workspace · ⌘T tab · ⌘W close · ⌘B sidebar"),
+                .child("⌘P palette · ⌘, prefs · ⌘T tab · ⌘W close · ⌘B sidebar"),
         )
 }

@@ -12,7 +12,9 @@ Switchboard enforces one simple layout rule: **workspaces in the sidebar, tabs a
 - **GPU-Accelerated Terminal Rendering**: Powered by `gpui` (Metal on macOS, Vulkan on Linux) and `alacritty_terminal` for crisp monospace rendering, 256-color / truecolor support, mouse selection, scrollback, and clipboard copy/paste.
 - **Drag-and-Drop & Inline Rename**: Reorder workspaces and tabs by dragging (including moving tabs between workspaces), and double-click any workspace or tab to rename it inline.
 - **Session & Coding-Agent Persistence**: Automatically saves workspaces, tabs, custom titles, and working directories to `session.json` (atomically written) and restores them on relaunch. If a tab is running an interactive coding agent (`agy`, `claude`, `codex`, or `gemini`), Switchboard detects it and automatically resumes the session on reload.
-- **Agent & Terminal Notifications**: Streams raw PTY output through an OSC/BEL scanner (`OSC 7` CWD, `OSC 9` / `99` / `777` notifications, and `BEL`) to surface unread badges on inactive workspaces and tabs, with one-shortcut jump (`⌘⇧U`) to the latest alert.
+- **Agent & Terminal Notifications**: Streams raw PTY output through an OSC/BEL scanner (`OSC 7` CWD, `OSC 9` / `99` / `777` notifications, and `BEL`) to surface unread badges on inactive workspaces and tabs, with one-shortcut jump (`⌘⇧U`) to the latest alert and rate-limited native OS desktop notifications when unfocused.
+- **Live Git Context Badges**: Polls Git branch and dirty state (`main*`, detached `@hash`) in the background (with `--no-optional-locks`) and displays it in both the workspace sidebar and bottom status bar.
+- **Zsh Shell Integration**: Includes `Scripts/shell-integration.zsh` for instant `OSC 7` working-directory updates and automatic `OSC 9` completion alerts for long-running commands.
 - **Native macOS `.app` Bundling**: Includes a helper script (`Scripts/bundle-macos.sh`) to generate `AppIcon.icns` from `assets/AppIcon.png` and package a standalone `Switchboard.app` with native menus, Dock icon, and `⌘` shortcuts.
 
 ---
@@ -62,6 +64,16 @@ open Switchboard.app
 open Switchboard.app
 ```
 
+### Optional: Zsh Shell Integration
+
+Source `Scripts/shell-integration.zsh` in your `~/.zshrc` for instant `OSC 7` CWD tracking and automatic `OSC 9` completion alerts for long-running commands (only activates inside interactive Switchboard terminals):
+
+```zsh
+# Optional: customize threshold in seconds (default: 15, set 0 to disable)
+export SWITCHBOARD_NOTIFY_THRESHOLD=15
+source /path/to/switchboard/Scripts/shell-integration.zsh
+```
+
 ### Run Tests
 
 ```bash
@@ -89,12 +101,14 @@ switchboard/
 ├── assets/
 │   └── AppIcon.png            # Source app icon (converted to .icns during bundling)
 ├── Scripts/
-│   └── bundle-macos.sh        # Builds binary, generates AppIcon.icns, creates Switchboard.app
+│   ├── bundle-macos.sh        # Builds binary, generates AppIcon.icns, creates Switchboard.app
+│   └── shell-integration.zsh  # Zsh hooks for OSC 7 CWD & OSC 9 long-command notifications
 └── src/
     ├── main.rs                # GPUI app bootstrap, native menus, window creation
     ├── actions.rs             # GPUI keyboard action definitions & bindings
     ├── theme.rs               # Color palette & UI styling tokens
     ├── models/
+    │   ├── context.rs         # Live workspace context models (GitStatus)
     │   ├── workspace.rs       # Workspace, WorkspaceId, WorkspaceColor
     │   └── tab.rs             # TabMetadata, TabId, compact CWD formatting
     ├── terminal/
@@ -104,6 +118,8 @@ switchboard/
     │   ├── colors.rs          # Terminal ANSI / 256 / truecolor palette mapping
     │   └── view.rs            # GPUI TerminalView (rendering, selection, scroll, mouse)
     ├── services/
+    │   ├── context_monitor.rs # Background Git status inspection (--porcelain=v2)
+    │   ├── notifications.rs   # Native desktop notifications with per-tab throttling
     │   ├── persistence.rs     # Atomic JSON save/load for session.json
     │   └── platform.rs        # OS-specific CWD lookup & coding-agent resume detection
     └── ui/
@@ -122,6 +138,5 @@ Planned features next up for Switchboard:
 
 - **Workspace Groups & Identity**: Collapsible named sidebar sections and custom workspace color/icon picker.
 - **Per-Tab Workflow & Checklist Drawer (`⌘⇧L`)**: Collapsible right-hand rail per tab with checkable & runnable steps, Paste Only vs. Run Immediately modes, `⌘⇧R` run-next-step, tab progress pills, and reusable templates (`templates.json`).
-- **Live Context Badges**: Background Git branch/dirty status (`main*`) and active listening TCP ports (`:3000`, `:8080`) per workspace.
-- **Desktop Notifications & Shell Integration**: Native OS notifications when unfocused and a `shell-integration.zsh` hook for command-done alerts.
+- **Live Context Badges (Ports)**: Background detection of active listening TCP ports (`:3000`, `:8080`) per workspace.
 - **Command Palette & Preferences**: Fuzzy workspace/tab/template switcher, `preferences.json` UI (font, theme, default shell), `⌘+Click` URL opening, and busy-tab close confirmation.

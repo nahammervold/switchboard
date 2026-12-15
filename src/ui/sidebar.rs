@@ -110,6 +110,8 @@ pub fn render_sidebar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                         .map(|m| m.display_cwd())
                         .unwrap_or_else(|| "~".to_string());
 
+                    let git_status = app.workspace_git.get(&ws_id).cloned();
+
                     let shortcut_hint = if idx < 9 {
                         format!("⌘{}", idx + 1)
                     } else {
@@ -332,6 +334,21 @@ pub fn render_sidebar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                                         }),
                                 ),
                         )
+                        .when_some(git_status, |el, git| {
+                            let color = if git.dirty {
+                                Theme::alert()
+                            } else {
+                                Theme::text_secondary()
+                            };
+                            el.child(
+                                div()
+                                    .pl(px(16.0))
+                                    .text_xs()
+                                    .text_color(color)
+                                    .truncate()
+                                    .child(format!("⎇ {}", git.display_label())),
+                            )
+                        })
                         .when_some(unread_preview, |el, preview| {
                             el.child(
                                 div()

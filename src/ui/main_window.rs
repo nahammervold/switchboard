@@ -23,7 +23,9 @@ use crate::actions::{
     Quit, SwitchWorkspace1, SwitchWorkspace2, SwitchWorkspace3, SwitchWorkspace4, SwitchWorkspace5,
     SwitchWorkspace6, SwitchWorkspace7, SwitchWorkspace8, SwitchWorkspace9, ToggleSidebar,
 };
-use crate::models::{TabId, TabMetadata, Workspace, WorkspaceColor, WorkspaceId};
+use crate::models::{GitStatus, TabId, TabMetadata, Workspace, WorkspaceColor, WorkspaceId};
+use crate::services::context_monitor;
+use crate::services::notifications::{self, NotificationThrottler};
 use crate::services::persistence::{self, SavedSession, SavedTab, SavedWorkspace};
 use crate::services::platform;
 use crate::terminal::session::default_shell_name;
@@ -93,6 +95,7 @@ fn default_start_dir() -> Option<PathBuf> {
 pub struct SwitchboardWindow {
     pub workspaces: Vec<Workspace>,
     pub active_workspace: Option<WorkspaceId>,
+    pub workspace_git: HashMap<WorkspaceId, GitStatus>,
     pub tab_meta: HashMap<TabId, TabMetadata>,
     pub tab_sessions: HashMap<TabId, Arc<TerminalSession>>,
     pub tab_views: HashMap<TabId, Entity<TerminalView>>,
@@ -105,6 +108,8 @@ pub struct SwitchboardWindow {
     restore_grace_until: HashMap<TabId, Instant>,
     workspace_counter: usize,
     unread_queue: VecDeque<TabId>,
+    window_is_active: bool,
+    notification_throttler: NotificationThrottler,
     events_tx: flume::Sender<TerminalEvent>,
     root_focus: FocusHandle,
 }
@@ -116,6 +121,7 @@ impl SwitchboardWindow {
         let mut this = Self {
             workspaces: Vec::new(),
             active_workspace: None,
+            workspace_git: HashMap::new(),
             tab_meta: HashMap::new(),
             tab_sessions: HashMap::new(),
             tab_views: HashMap::new(),
@@ -128,9 +134,17 @@ impl SwitchboardWindow {
             restore_grace_until: HashMap::new(),
             workspace_counter: 0,
             unread_queue: VecDeque::new(),
+            window_is_active: window.is_window_active(),
+            notification_throttler: NotificationThrottler::new(),
             events_tx,
             root_focus: cx.focus_handle(),
         };
+
+        // Track window focus so desktop notifications only fire when Switchboard is unfocused.
+        cx.observe_window_activation(window, |this, window, _cx| {
+            this.window_is_active = window.is_window_active();
+        })
+        .detach();
 
         // Restore previous session (workspaces, tabs, and CWDs), or start fresh in ~/.
         if let Some(saved) = persistence::load_session().filter(|s| !s.workspaces.is_empty()) {
@@ -154,8 +168,6 @@ impl SwitchboardWindow {
         // Periodic background poller (every 2s) tracking shell CWDs and active agent sessions.
         cx.spawn(async move |weak_self, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-
                 // Collect (TabId, pid) pairs on the foreground thread.
                 let targets: Vec<(TabId, u32)> = match weak_self.read_with(cx, |this, _| {
                     this.tab_sessions
@@ -167,66 +179,185 @@ impl SwitchboardWindow {
                     Err(_) => break,
                 };
 
-                if targets.is_empty() {
-                    continue;
-                }
+                if !targets.is_empty() {
+                    // Query OS process CWDs and active agent CLIs off the UI thread
+                    // so rendering never stalls.
+                    let (cwd_updates, agent_updates): (
+                        Vec<(TabId, PathBuf)>,
+                        Vec<(TabId, Option<String>)>,
+                    ) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let pids: Vec<u32> = targets.iter().map(|&(_, pid)| pid).collect();
+                            let agents_by_pid = platform::active_agent_resume_commands(&pids);
 
-                // Query OS process CWDs and active agent CLIs off the UI thread so rendering never stalls.
-                let (cwd_updates, agent_updates): (Vec<(TabId, PathBuf)>, Vec<(TabId, Option<String>)>) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let pids: Vec<u32> = targets.iter().map(|&(_, pid)| pid).collect();
-                        let agents_by_pid = platform::active_agent_resume_commands(&pids);
+                            let cwds = targets
+                                .iter()
+                                .filter_map(|&(tid, pid)| {
+                                    platform::process_cwd(pid).map(|p| (tid, p))
+                                })
+                                .collect();
+                            let agents = targets
+                                .iter()
+                                .map(|&(tid, pid)| (tid, agents_by_pid.get(&pid).cloned()))
+                                .collect();
+                            (cwds, agents)
+                        })
+                        .await;
 
-                        let cwds = targets
-                            .iter()
-                            .filter_map(|&(tid, pid)| platform::process_cwd(pid).map(|p| (tid, p)))
-                            .collect();
-                        let agents = targets
-                            .iter()
-                            .map(|&(tid, pid)| (tid, agents_by_pid.get(&pid).cloned()))
-                            .collect();
-                        (cwds, agents)
-                    })
-                    .await;
+                    let res = weak_self.update(cx, |this, cx| {
+                        let now = Instant::now();
+                        this.restore_grace_until.retain(|_, deadline| *deadline > now);
 
-                let res = weak_self.update(cx, |this, cx| {
-                    let now = Instant::now();
-                    this.restore_grace_until.retain(|_, deadline| *deadline > now);
-
-                    let mut changed = false;
-                    for (tid, path) in cwd_updates {
-                        if let Some(meta) = this.tab_meta.get_mut(&tid) {
-                            if meta.cwd.as_ref() != Some(&path) {
+                        let mut changed = false;
+                        for (tid, path) in cwd_updates {
+                            if let Some(meta) = this.tab_meta.get_mut(&tid)
+                                && meta.cwd.as_ref() != Some(&path)
+                            {
                                 meta.cwd = Some(path);
                                 changed = true;
                             }
                         }
-                    }
-                    for (tid, detected_cmd) in agent_updates {
-                        if let Some(meta) = this.tab_meta.get_mut(&tid) {
-                            let in_grace = this.restore_grace_until.contains_key(&tid);
-                            if detected_cmd.is_some() {
-                                // Agent is now running; clear grace period and record latest flags.
-                                this.restore_grace_until.remove(&tid);
-                                if meta.resume_command != detected_cmd {
-                                    meta.resume_command = detected_cmd;
+                        for (tid, detected_cmd) in agent_updates {
+                            if let Some(meta) = this.tab_meta.get_mut(&tid) {
+                                let in_grace = this.restore_grace_until.contains_key(&tid);
+                                if detected_cmd.is_some() {
+                                    // Agent is now running; clear grace period and record latest flags.
+                                    this.restore_grace_until.remove(&tid);
+                                    if meta.resume_command != detected_cmd {
+                                        meta.resume_command = detected_cmd;
+                                        changed = true;
+                                    }
+                                } else if !in_grace && meta.resume_command.is_some() {
+                                    meta.resume_command = None;
                                     changed = true;
                                 }
-                            } else if !in_grace && meta.resume_command.is_some() {
-                                meta.resume_command = None;
-                                changed = true;
                             }
                         }
+                        if changed {
+                            this.persist_session();
+                            cx.notify();
+                        }
+                    });
+                    if res.is_err() {
+                        break;
                     }
-                    if changed {
-                        this.persist_session();
-                        cx.notify();
-                    }
-                });
-                if res.is_err() {
-                    break;
                 }
+
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
+        })
+        .detach();
+
+        // Separate background poller (every 3s while active) for Git branch/dirty badges,
+        // isolated from CWD/agent polling so a slow repository never stalls process tracking.
+        cx.spawn(async move |weak_self, cx| {
+            let mut first_tick = true;
+            loop {
+                let snapshot = match weak_self.read_with(cx, |this, _| {
+                    let should_poll = first_tick || this.window_is_active;
+                    let ws_targets: Vec<(WorkspaceId, Option<PathBuf>)> = if should_poll {
+                        this.workspaces
+                            .iter()
+                            .map(|ws| {
+                                let active_cwd = ws
+                                    .active_tab
+                                    .and_then(|tid| this.tab_meta.get(&tid))
+                                    .and_then(|m| m.cwd.clone());
+                                (ws.id, active_cwd)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (should_poll, ws_targets)
+                }) {
+                    Ok(data) => data,
+                    Err(_) => break,
+                };
+
+                first_tick = false;
+                let (should_poll, ws_targets) = snapshot;
+
+                if should_poll && !ws_targets.is_empty() {
+                    let polled: Vec<(WorkspaceId, Option<PathBuf>, Option<GitStatus>)> = cx
+                        .background_executor()
+                        .spawn(async move {
+                            // Deduplicate Git inspections by CWD so multiple workspaces in the
+                            // same repository only invoke `git` once per poll cycle.
+                            let mut git_cache: HashMap<PathBuf, Option<GitStatus>> = HashMap::new();
+                            ws_targets
+                                .into_iter()
+                                .map(|(ws_id, dir)| {
+                                    let status = dir.as_ref().and_then(|d| {
+                                        git_cache
+                                            .entry(d.clone())
+                                            .or_insert_with(|| {
+                                                context_monitor::inspect_git_status(d)
+                                            })
+                                            .clone()
+                                    });
+                                    (ws_id, dir, status)
+                                })
+                                .collect()
+                        })
+                        .await;
+
+                    let res = weak_self.update(cx, |this, cx| {
+                        let mut changed = false;
+
+                        // Drop entries for any workspaces closed while the poll was in flight.
+                        let before_len = this.workspace_git.len();
+                        this.workspace_git
+                            .retain(|ws_id, _| this.workspaces.iter().any(|w| w.id == *ws_id));
+                        if this.workspace_git.len() != before_len {
+                            changed = true;
+                        }
+
+                        for (ws_id, polled_dir, status) in polled {
+                            // Only apply results if the workspace still exists and its active CWD
+                            // has not moved since the snapshot was taken.
+                            let current_dir = this
+                                .workspaces
+                                .iter()
+                                .find(|w| w.id == ws_id)
+                                .map(|ws| {
+                                    ws.active_tab
+                                        .and_then(|tid| this.tab_meta.get(&tid))
+                                        .and_then(|m| m.cwd.clone())
+                                });
+                            let Some(current_dir) = current_dir else {
+                                continue;
+                            };
+                            if current_dir != polled_dir {
+                                continue;
+                            }
+
+                            match status {
+                                Some(git) => {
+                                    if this.workspace_git.get(&ws_id) != Some(&git) {
+                                        this.workspace_git.insert(ws_id, git);
+                                        changed = true;
+                                    }
+                                }
+                                None => {
+                                    if this.workspace_git.remove(&ws_id).is_some() {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if changed {
+                            cx.notify();
+                        }
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+
+                cx.background_executor().timer(Duration::from_secs(3)).await;
             }
         })
         .detach();
@@ -296,25 +427,19 @@ impl SwitchboardWindow {
                     }
                 }
                 TerminalEvent::Notification(tab_id, message) => {
-                    if active_tab != Some(tab_id) {
-                        if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
-                            meta.has_unread_notification = true;
-                            meta.last_notification = Some(message);
-                            self.push_unread(tab_id);
-                            notify_window = true;
-                        }
+                    if self.handle_alert(tab_id, message, false, active_tab, cx) {
+                        notify_window = true;
                     }
                 }
                 TerminalEvent::Bell(tab_id) => {
-                    if active_tab != Some(tab_id) {
-                        if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
-                            meta.has_unread_notification = true;
-                            if meta.last_notification.is_none() {
-                                meta.last_notification = Some("Bell alert".to_string());
-                            }
-                            self.push_unread(tab_id);
-                            notify_window = true;
-                        }
+                    if self.handle_alert(
+                        tab_id,
+                        "Terminal bell alert".to_string(),
+                        true,
+                        active_tab,
+                        cx,
+                    ) {
+                        notify_window = true;
                     }
                 }
                 TerminalEvent::Exited(tab_id) => {
@@ -351,6 +476,68 @@ impl SwitchboardWindow {
             meta.last_notification = None;
         }
         self.unread_queue.retain(|&id| id != tab_id);
+    }
+
+    /// Records unread state for inactive tabs and dispatches a desktop notification when unfocused.
+    fn handle_alert(
+        &mut self,
+        tab_id: TabId,
+        message: String,
+        is_bell: bool,
+        active_tab: Option<TabId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut ui_changed = false;
+        if active_tab != Some(tab_id)
+            && let Some(meta) = self.tab_meta.get_mut(&tab_id)
+        {
+            meta.has_unread_notification = true;
+            if is_bell {
+                if meta.last_notification.is_none() {
+                    meta.last_notification = Some("Bell alert".to_string());
+                }
+            } else {
+                meta.last_notification = Some(message.clone());
+            }
+            self.push_unread(tab_id);
+            ui_changed = true;
+        }
+        if !self.window_is_active {
+            self.dispatch_desktop_notification(tab_id, message, cx);
+        }
+        ui_changed
+    }
+
+    /// Sends a rate-limited OS desktop notification off the UI thread.
+    fn dispatch_desktop_notification(
+        &mut self,
+        tab_id: TabId,
+        body: String,
+        cx: &mut Context<Self>,
+    ) {
+        // Ignore queued events for tabs that have already been closed.
+        let Some(meta) = self.tab_meta.get(&tab_id) else {
+            return;
+        };
+        let tab_title = meta.title.clone();
+
+        if !self.notification_throttler.should_send(tab_id, Instant::now()) {
+            return;
+        }
+
+        let ws_name = self
+            .workspaces
+            .iter()
+            .find(|ws| ws.tabs.contains(&tab_id))
+            .map(|ws| ws.name.clone())
+            .unwrap_or_else(|| "Switchboard".to_string());
+        let title = format!("{ws_name} · {tab_title}");
+
+        cx.background_executor()
+            .spawn(async move {
+                notifications::send_desktop_notification(&title, &body);
+            })
+            .detach();
     }
 
     pub fn current_workspace(&self) -> Option<&Workspace> {
@@ -812,6 +999,16 @@ impl SwitchboardWindow {
         }
     }
 
+    /// Releases all per-tab runtime state when a tab is closed.
+    fn remove_tab_state(&mut self, tab_id: TabId) {
+        self.tab_meta.remove(&tab_id);
+        self.tab_sessions.remove(&tab_id);
+        self.tab_views.remove(&tab_id);
+        self.restore_grace_until.remove(&tab_id);
+        self.notification_throttler.remove(tab_id);
+        self.unread_queue.retain(|&id| id != tab_id);
+    }
+
     pub fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         let mut owning_ws_id = None;
         for ws in &mut self.workspaces {
@@ -822,11 +1019,7 @@ impl SwitchboardWindow {
             }
         }
 
-        self.tab_meta.remove(&tab_id);
-        self.tab_sessions.remove(&tab_id);
-        self.tab_views.remove(&tab_id);
-        self.restore_grace_until.remove(&tab_id);
-        self.unread_queue.retain(|&id| id != tab_id);
+        self.remove_tab_state(tab_id);
 
         // If the workspace became empty: close it if other workspaces exist, else open a fresh tab.
         if let Some(ws_id) = owning_ws_id {
@@ -864,12 +1057,9 @@ impl SwitchboardWindow {
         }
         if let Some(pos) = self.workspaces.iter().position(|w| w.id == ws_id) {
             let removed = self.workspaces.remove(pos);
+            self.workspace_git.remove(&ws_id);
             for tab_id in removed.tabs {
-                self.tab_meta.remove(&tab_id);
-                self.tab_sessions.remove(&tab_id);
-                self.tab_views.remove(&tab_id);
-                self.restore_grace_until.remove(&tab_id);
-                self.unread_queue.retain(|&id| id != tab_id);
+                self.remove_tab_state(tab_id);
             }
 
             if self.active_workspace == Some(ws_id) {
@@ -964,6 +1154,7 @@ impl SwitchboardWindow {
             .unwrap_or(false);
         if src_empty && self.workspaces.len() > 1 {
             self.workspaces.retain(|w| w.id != source_ws_id);
+            self.workspace_git.remove(&source_ws_id);
         }
 
         self.select_tab(tab_id, window, cx);

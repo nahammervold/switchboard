@@ -33,6 +33,11 @@ pub fn render_status_bar(app: &SwitchboardWindow) -> impl IntoElement {
         None => (String::from("~"), String::new()),
     };
 
+    let git_status = app
+        .active_workspace
+        .and_then(|id| app.workspace_git.get(&id))
+        .cloned();
+
     let unread_count = app
         .tab_meta
         .values()
@@ -66,6 +71,19 @@ pub fn render_status_bar(app: &SwitchboardWindow) -> impl IntoElement {
                 )
                 .child("·")
                 .child(div().truncate().child(cwd_text))
+                .when_some(git_status, |el, git| {
+                    let color = if git.dirty {
+                        Theme::alert()
+                    } else {
+                        Theme::text_secondary()
+                    };
+                    el.child("·").child(
+                        div()
+                            .text_color(color)
+                            .flex_shrink_0()
+                            .child(format!("git: {}", git.display_label())),
+                    )
+                })
                 .when(!dims_text.is_empty(), |el| {
                     el.child("·").child(dims_text)
                 }),

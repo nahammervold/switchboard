@@ -3,8 +3,10 @@
 //! Keeping data structures independent from GPUI views makes them easy to read,
 //! serialize with `serde`, and unit-test with `cargo test`.
 
+pub mod context;
 pub mod tab;
 pub mod workspace;
 
+pub use context::GitStatus;
 pub use tab::{TabId, TabMetadata};
 pub use workspace::{Workspace, WorkspaceColor, WorkspaceId};

@@ -4834,6 +4834,7 @@ dependencies = [
  "flume 0.11.1",
  "gpui",
  "gpui_platform",
+ "notify-rust",
  "parking_lot",
  "portable-pty",
  "serde",

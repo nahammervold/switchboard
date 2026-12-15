@@ -140,6 +140,9 @@ Working directories are tracked via `OSC 7` escape sequences with an OS-level fa
 
 ```text
 switchboard/
+├── .github/
+│   └── workflows/
+│       └── ci.yml             # GitHub Actions CI (macOS build, test, bundle, fmt/clippy)
 ├── Cargo.toml
 ├── assets/
 │   └── AppIcon.png            # Source app icon (converted to .icns during bundling)

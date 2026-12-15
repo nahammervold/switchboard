@@ -5,13 +5,15 @@ use gpui::{IntoElement, ParentElement, Styled, div, px};
 
 use crate::theme::Theme;
 use crate::ui::main_window::SwitchboardWindow;
+use crate::ui::sidebar::render_workspace_badge;
 
 /// Renders the slim bottom context strip.
 pub fn render_status_bar(app: &SwitchboardWindow) -> impl IntoElement {
-    let ws_name = app
-        .current_workspace()
+    let active_ws = app.current_workspace();
+    let ws_name = active_ws
         .map(|ws| ws.name.clone())
         .unwrap_or_else(|| "Switchboard".to_string());
+    let ws_badge = active_ws.map(|ws| (ws.icon, ws.color.to_hsla()));
 
     let (cwd_text, dims_text) = match app.active_tab_id() {
         Some(tab_id) => {
@@ -65,9 +67,18 @@ pub fn render_status_bar(app: &SwitchboardWindow) -> impl IntoElement {
                 .min_w_0()
                 .child(
                     div()
-                        .text_color(Theme::text_secondary())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child(ws_name),
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .when_some(ws_badge, |el, (icon, color)| {
+                            el.child(render_workspace_badge(icon, color))
+                        })
+                        .child(
+                            div()
+                                .text_color(Theme::text_secondary())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(ws_name),
+                        ),
                 )
                 .child("·")
                 .child(div().truncate().child(cwd_text))

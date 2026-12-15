@@ -15,6 +15,21 @@ pub struct Tooltip {
 }
 
 impl Tooltip {
+    /// Returns a GPUI tooltip builder closure with an action label and no shortcut.
+    pub fn text(
+        label: impl Into<SharedString>,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let label = label.into();
+        move |_window, cx| {
+            let label = label.clone();
+            cx.new(|_| Self {
+                label,
+                shortcut: None,
+            })
+            .into()
+        }
+    }
+
     /// Returns a GPUI tooltip builder closure with an action label and keyboard shortcut.
     pub fn with_shortcut(
         label: impl Into<SharedString>,

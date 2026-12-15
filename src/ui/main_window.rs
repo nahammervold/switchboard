@@ -23,10 +23,15 @@ use crate::actions::{
     Quit, SwitchWorkspace1, SwitchWorkspace2, SwitchWorkspace3, SwitchWorkspace4, SwitchWorkspace5,
     SwitchWorkspace6, SwitchWorkspace7, SwitchWorkspace8, SwitchWorkspace9, ToggleSidebar,
 };
-use crate::models::{GitStatus, TabId, TabMetadata, Workspace, WorkspaceColor, WorkspaceId};
+use crate::models::{
+    GitStatus, TabId, TabMetadata, Workspace, WorkspaceColor, WorkspaceGroup, WorkspaceGroupId,
+    WorkspaceIcon, WorkspaceId,
+};
 use crate::services::context_monitor;
 use crate::services::notifications::{self, NotificationThrottler};
-use crate::services::persistence::{self, SavedSession, SavedTab, SavedWorkspace};
+use crate::services::persistence::{
+    self, SavedSession, SavedTab, SavedWorkspace, SavedWorkspaceGroup,
+};
 use crate::services::platform;
 use crate::terminal::session::default_shell_name;
 use crate::terminal::{TerminalEvent, TerminalSession, TerminalView};
@@ -77,10 +82,11 @@ impl Render for DragGhost {
     }
 }
 
-/// Identifies which workspace or tab is currently being renamed inline.
+/// Identifies which workspace, group, or tab is currently being renamed inline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenamingTarget {
     Workspace(WorkspaceId),
+    Group(WorkspaceGroupId),
     Tab(TabId),
 }
 
@@ -93,8 +99,10 @@ fn default_start_dir() -> Option<PathBuf> {
 }
 
 pub struct SwitchboardWindow {
+    pub groups: Vec<WorkspaceGroup>,
     pub workspaces: Vec<Workspace>,
     pub active_workspace: Option<WorkspaceId>,
+    pub identity_picker_workspace: Option<WorkspaceId>,
     pub workspace_git: HashMap<WorkspaceId, GitStatus>,
     pub tab_meta: HashMap<TabId, TabMetadata>,
     pub tab_sessions: HashMap<TabId, Arc<TerminalSession>>,
@@ -119,8 +127,10 @@ impl SwitchboardWindow {
         let (events_tx, events_rx) = flume::unbounded::<TerminalEvent>();
 
         let mut this = Self {
+            groups: Vec::new(),
             workspaces: Vec::new(),
             active_workspace: None,
+            identity_picker_workspace: None,
             workspace_git: HashMap::new(),
             tab_meta: HashMap::new(),
             tab_sessions: HashMap::new(),
@@ -558,12 +568,26 @@ impl SwitchboardWindow {
     ) {
         self.sidebar_visible = saved.sidebar_visible;
         self.workspace_counter = saved.workspace_counter.max(saved.workspaces.len());
+        self.groups = saved
+            .groups
+            .into_iter()
+            .map(|g| WorkspaceGroup {
+                id: g.id,
+                name: g.name,
+                collapsed: g.collapsed,
+            })
+            .collect();
 
         for saved_ws in saved.workspaces {
+            let valid_group = saved_ws
+                .group_id
+                .filter(|gid| self.groups.iter().any(|g| g.id == *gid));
             let ws = Workspace {
                 id: saved_ws.id,
                 name: saved_ws.name,
                 color: saved_ws.color,
+                icon: saved_ws.icon,
+                group_id: valid_group,
                 tabs: Vec::new(),
                 active_tab: None,
             };
@@ -643,9 +667,18 @@ impl SwitchboardWindow {
         }
     }
 
-    /// Serializes current workspaces, tabs, custom titles, and CWDs to disk.
+    /// Serializes current groups, workspaces, tabs, custom titles, and CWDs to disk.
     pub fn persist_session(&self) {
         let saved = SavedSession {
+            groups: self
+                .groups
+                .iter()
+                .map(|g| SavedWorkspaceGroup {
+                    id: g.id,
+                    name: g.name.clone(),
+                    collapsed: g.collapsed,
+                })
+                .collect(),
             workspaces: self
                 .workspaces
                 .iter()
@@ -653,6 +686,8 @@ impl SwitchboardWindow {
                     id: ws.id,
                     name: ws.name.clone(),
                     color: ws.color,
+                    icon: ws.icon,
+                    group_id: ws.group_id,
                     active_tab: ws.active_tab,
                     tabs: ws
                         .tabs
@@ -696,6 +731,23 @@ impl SwitchboardWindow {
         }
     }
 
+    /// Starts inline renaming for a workspace group header in the sidebar.
+    pub fn start_rename_group(
+        &mut self,
+        group_id: WorkspaceGroupId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group) = self.groups.iter().find(|g| g.id == group_id) {
+            self.renaming = Some(RenamingTarget::Group(group_id));
+            self.rename_buffer = group.name.clone();
+            self.rename_selected_all = true;
+            self.pending_rename_focus = true;
+            window.focus(&self.rename_focus, cx);
+            cx.notify();
+        }
+    }
+
     /// Starts inline renaming for a tab in the top tab bar.
     pub fn start_rename_tab(
         &mut self,
@@ -727,6 +779,11 @@ impl SwitchboardWindow {
                 RenamingTarget::Workspace(ws_id) => {
                     if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
                         ws.name = new_name;
+                    }
+                }
+                RenamingTarget::Group(group_id) => {
+                    if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
+                        group.name = new_name;
                     }
                 }
                 RenamingTarget::Tab(tab_id) => {
@@ -838,6 +895,135 @@ impl SwitchboardWindow {
         }
     }
 
+    /// Returns workspace IDs in their exact top-to-bottom visual order in the sidebar
+    /// (ungrouped workspaces first, followed by each group's workspaces).
+    pub fn ordered_workspace_ids(&self) -> Vec<WorkspaceId> {
+        let mut ordered = Vec::with_capacity(self.workspaces.len());
+        for ws in &self.workspaces {
+            if ws.group_id.is_none() {
+                ordered.push(ws.id);
+            }
+        }
+        for group in &self.groups {
+            for ws in &self.workspaces {
+                if ws.group_id == Some(group.id) {
+                    ordered.push(ws.id);
+                }
+            }
+        }
+        ordered
+    }
+
+    /// Creates a new sidebar workspace group and immediately starts inline-renaming it.
+    pub fn create_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
+        let group = WorkspaceGroup::new(format!("Group {}", self.groups.len() + 1));
+        let group_id = group.id;
+        self.groups.push(group);
+        self.persist_session();
+        self.start_rename_group(group_id, window, cx);
+    }
+
+    /// Toggles a workspace group's collapsed state in the sidebar.
+    pub fn toggle_group_collapsed(
+        &mut self,
+        group_id: WorkspaceGroupId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            group.collapsed = !group.collapsed;
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    /// Deletes a workspace group, moving any member workspaces back to ungrouped.
+    pub fn delete_group(&mut self, group_id: WorkspaceGroupId, cx: &mut Context<Self>) {
+        let before = self.groups.len();
+        self.groups.retain(|g| g.id != group_id);
+        if self.groups.len() == before {
+            return;
+        }
+        for ws in &mut self.workspaces {
+            if ws.group_id == Some(group_id) {
+                ws.group_id = None;
+            }
+        }
+        if self.renaming == Some(RenamingTarget::Group(group_id)) {
+            self.renaming = None;
+            self.rename_buffer.clear();
+            self.rename_selected_all = false;
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Moves a workspace into `target_group` (or ungroups it when `None`).
+    pub fn move_workspace_to_group(
+        &mut self,
+        ws_id: WorkspaceId,
+        target_group: Option<WorkspaceGroupId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(gid) = target_group {
+            if let Some(group) = self.groups.iter_mut().find(|g| g.id == gid) {
+                group.collapsed = false;
+            } else {
+                return;
+            }
+        }
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            if ws.group_id == target_group {
+                return;
+            }
+            ws.group_id = target_group;
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    /// Toggles the inline color and icon picker for `ws_id`.
+    pub fn toggle_identity_picker(&mut self, ws_id: WorkspaceId, cx: &mut Context<Self>) {
+        if self.identity_picker_workspace == Some(ws_id) {
+            self.identity_picker_workspace = None;
+        } else {
+            self.identity_picker_workspace = Some(ws_id);
+        }
+        cx.notify();
+    }
+
+    /// Updates a workspace's accent color and persists the session.
+    pub fn set_workspace_color(
+        &mut self,
+        ws_id: WorkspaceId,
+        color: WorkspaceColor,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            if ws.color != color {
+                ws.color = color;
+                self.persist_session();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Updates a workspace's sidebar badge icon and persists the session.
+    pub fn set_workspace_icon(
+        &mut self,
+        ws_id: WorkspaceId,
+        icon: WorkspaceIcon,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            if ws.icon != icon {
+                ws.icon = icon;
+                self.persist_session();
+                cx.notify();
+            }
+        }
+    }
+
     /// Creates a new workspace with an initial terminal tab and focuses it.
     pub fn create_workspace(
         &mut self,
@@ -845,11 +1031,30 @@ impl SwitchboardWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let group_id = self.current_workspace().and_then(|ws| ws.group_id);
+        self.create_workspace_in_group(name, group_id, window, cx);
+    }
+
+    /// Creates a new workspace inside `group_id` (or ungrouped if `None`).
+    pub fn create_workspace_in_group(
+        &mut self,
+        name: Option<String>,
+        group_id: Option<WorkspaceGroupId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.commit_rename(window, cx);
+        self.identity_picker_workspace = None;
         self.workspace_counter += 1;
         let ws_name = name.unwrap_or_else(|| format!("Workspace {}", self.workspace_counter));
         let color = WorkspaceColor::from_index(self.workspace_counter.saturating_sub(1));
-        let ws = Workspace::new(ws_name, color);
+        let mut ws = Workspace::new(ws_name, color);
+        ws.group_id = group_id.filter(|gid| self.groups.iter().any(|g| g.id == *gid));
+        if let Some(gid) = ws.group_id
+            && let Some(group) = self.groups.iter_mut().find(|g| g.id == gid)
+        {
+            group.collapsed = false;
+        }
         let ws_id = ws.id;
         self.workspaces.push(ws);
         self.active_workspace = Some(ws_id);
@@ -966,13 +1171,26 @@ impl SwitchboardWindow {
         cx: &mut Context<Self>,
     ) {
         self.commit_rename(window, cx);
+        if self.identity_picker_workspace != Some(ws_id) {
+            self.identity_picker_workspace = None;
+        }
         if self.active_workspace == Some(ws_id) {
             if let Some(tab_id) = self.active_tab_id() {
                 self.focus_tab(tab_id, window, cx);
             }
             return;
         }
-        if self.workspaces.iter().any(|ws| ws.id == ws_id) {
+        if let Some(target_group) = self
+            .workspaces
+            .iter()
+            .find(|ws| ws.id == ws_id)
+            .map(|ws| ws.group_id)
+        {
+            if let Some(gid) = target_group
+                && let Some(group) = self.groups.iter_mut().find(|g| g.id == gid)
+            {
+                group.collapsed = false;
+            }
             self.active_workspace = Some(ws_id);
             if let Some(tab_id) = self.active_tab_id() {
                 self.clear_unread(tab_id);
@@ -990,8 +1208,15 @@ impl SwitchboardWindow {
             return;
         }
         if let Some(ws) = self.workspaces.iter_mut().find(|w| w.tabs.contains(&tab_id)) {
-            self.active_workspace = Some(ws.id);
+            let ws_id = ws.id;
+            let group_id = ws.group_id;
             ws.active_tab = Some(tab_id);
+            self.active_workspace = Some(ws_id);
+            if let Some(gid) = group_id
+                && let Some(group) = self.groups.iter_mut().find(|g| g.id == gid)
+            {
+                group.collapsed = false;
+            }
             self.clear_unread(tab_id);
             self.focus_tab(tab_id, window, cx);
             self.persist_session();
@@ -1058,6 +1283,9 @@ impl SwitchboardWindow {
         if let Some(pos) = self.workspaces.iter().position(|w| w.id == ws_id) {
             let removed = self.workspaces.remove(pos);
             self.workspace_git.remove(&ws_id);
+            if self.identity_picker_workspace == Some(ws_id) {
+                self.identity_picker_workspace = None;
+            }
             for tab_id in removed.tabs {
                 self.remove_tab_state(tab_id);
             }
@@ -1073,7 +1301,8 @@ impl SwitchboardWindow {
         cx.notify();
     }
 
-    /// Reorders workspaces in the sidebar when a workspace is dropped onto another.
+    /// Reorders workspaces in the sidebar when a workspace is dropped onto another,
+    /// adopting the target workspace's group if they differ.
     pub fn reorder_workspace(
         &mut self,
         dragged_id: WorkspaceId,
@@ -1089,8 +1318,15 @@ impl SwitchboardWindow {
         let Some(to_idx) = self.workspaces.iter().position(|w| w.id == target_id) else {
             return;
         };
-        let ws = self.workspaces.remove(from_idx);
-        self.workspaces.insert(to_idx, ws);
+        let target_group = self.workspaces[to_idx].group_id;
+        let mut ws = self.workspaces.remove(from_idx);
+        ws.group_id = target_group;
+        let insert_idx = self
+            .workspaces
+            .iter()
+            .position(|w| w.id == target_id)
+            .unwrap_or(self.workspaces.len());
+        self.workspaces.insert(insert_idx, ws);
         self.persist_session();
         cx.notify();
     }
@@ -1185,22 +1421,23 @@ impl SwitchboardWindow {
     }
 
     fn cycle_workspace(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspaces.len() <= 1 {
+        let ordered = self.ordered_workspace_ids();
+        if ordered.len() <= 1 {
             return;
         }
         let current_idx = self
             .active_workspace
-            .and_then(|active| self.workspaces.iter().position(|w| w.id == active))
+            .and_then(|active| ordered.iter().position(|&id| id == active))
             .unwrap_or(0);
-        let len = self.workspaces.len() as isize;
+        let len = ordered.len() as isize;
         let next_idx = (current_idx as isize + delta).rem_euclid(len) as usize;
-        let next_ws = self.workspaces[next_idx].id;
+        let next_ws = ordered[next_idx];
         self.select_workspace(next_ws, window, cx);
     }
 
     fn switch_workspace_by_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ws) = self.workspaces.get(idx) {
-            let ws_id = ws.id;
+        let ordered = self.ordered_workspace_ids();
+        if let Some(&ws_id) = ordered.get(idx) {
             self.select_workspace(ws_id, window, cx);
         }
     }

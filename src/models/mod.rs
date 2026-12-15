@@ -9,4 +9,6 @@ pub mod workspace;
 
 pub use context::GitStatus;
 pub use tab::{TabId, TabMetadata};
-pub use workspace::{Workspace, WorkspaceColor, WorkspaceId};
+pub use workspace::{
+    Workspace, WorkspaceColor, WorkspaceGroup, WorkspaceGroupId, WorkspaceIcon, WorkspaceId,
+};

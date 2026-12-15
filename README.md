@@ -8,7 +8,7 @@ Switchboard enforces one simple layout rule: **workspaces in the sidebar, tabs a
 
 ## Features
 
-- **Workspaces & Tabbed Terminals**: Organize shells into color-coded workspaces in a collapsible left sidebar and switch between full-bleed terminal tabs across the top. Every tab keeps its underlying PTY and scrollback live in memory while you switch.
+- **Workspaces, Groups & Identity**: Organize shells into color- and icon-coded workspaces in a collapsible left sidebar, group workspaces under collapsible named sections (drag to group/ungroup, double-click to rename), and click any workspace's badge to customize its accent color and icon. Every tab keeps its underlying PTY and scrollback live in memory while you switch.
 - **GPU-Accelerated Terminal Rendering**: Powered by `gpui` (Metal on macOS, Vulkan on Linux) and `alacritty_terminal` for crisp monospace rendering, 256-color / truecolor support, mouse selection, scrollback, and clipboard copy/paste.
 - **Drag-and-Drop & Inline Rename**: Reorder workspaces and tabs by dragging (including moving tabs between workspaces), and double-click any workspace or tab to rename it inline.
 - **Session & Coding-Agent Persistence**: Automatically saves workspaces, tabs, custom titles, and working directories to `session.json` (atomically written) and restores them on relaunch. If a tab is running an interactive coding agent (`agy`, `claude`, `codex`, or `gemini`), Switchboard detects it and automatically resumes the session on reload.
@@ -34,6 +34,15 @@ Switchboard enforces one simple layout rule: **workspaces in the sidebar, tabs a
 | `⌘C` / `⌘V` | Copy selection / Paste clipboard |
 | `⌘K` | Clear terminal scrollback |
 | `⌘Q` | Quit Switchboard |
+
+---
+
+## Usage Tips
+
+- **Move a tab between workspaces**: Drag any tab from the top tab bar and drop it onto a workspace row in the left sidebar.
+- **Reorder & group**: Drag tabs to reorder them in the tab bar, or drag workspaces in the sidebar to reorder, group under a section header, or ungroup.
+- **Inline rename**: Double-click any workspace, workspace group header, or tab to rename it inline (`Enter` to confirm, `Esc` to cancel).
+- **Customize workspace badge**: Click a workspace's icon/color badge in the sidebar to pick a custom accent color and icon.
 
 ---
 
@@ -109,7 +118,7 @@ switchboard/
     ├── theme.rs               # Color palette & UI styling tokens
     ├── models/
     │   ├── context.rs         # Live workspace context models (GitStatus)
-    │   ├── workspace.rs       # Workspace, WorkspaceId, WorkspaceColor
+    │   ├── workspace.rs       # Workspace, WorkspaceGroup, WorkspaceColor, WorkspaceIcon
     │   └── tab.rs             # TabMetadata, TabId, compact CWD formatting
     ├── terminal/
     │   ├── session.rs         # portable-pty lifecycle, alacritty_terminal grid, input writer
@@ -136,6 +145,5 @@ switchboard/
 
 Planned features next up for Switchboard:
 
-- **Workspace Groups & Identity**: Collapsible named sidebar sections and custom workspace color/icon picker.
 - **Per-Tab Workflow & Checklist Drawer (`⌘⇧L`)**: Collapsible right-hand rail per tab with checkable & runnable steps, Paste Only vs. Run Immediately modes, `⌘⇧R` run-next-step, tab progress pills, and reusable templates (`templates.json`).
 - **Command Palette & Preferences**: Fuzzy workspace/tab/template switcher, `preferences.json` UI (font, theme, default shell), `⌘+Click` URL opening, and busy-tab close confirmation.

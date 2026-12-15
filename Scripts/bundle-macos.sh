@@ -26,8 +26,24 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/switchboard"
 
-if [[ -f "$PROJECT_DIR/assets/AppIcon.icns" ]]; then
-    cp "$PROJECT_DIR/assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+ICON_PNG="$PROJECT_DIR/assets/AppIcon.png"
+ICON_ICNS="$PROJECT_DIR/assets/AppIcon.icns"
+
+if [[ -f "$ICON_PNG" && ( ! -f "$ICON_ICNS" || "$ICON_PNG" -nt "$ICON_ICNS" ) ]]; then
+    echo "Generating AppIcon.icns from AppIcon.png..."
+    ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+    mkdir -p "$ICONSET_DIR"
+    for size in 16 32 128 256 512; do
+        double=$((size * 2))
+        sips -z "$size" "$size" "$ICON_PNG" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+        sips -z "$double" "$double" "$ICON_PNG" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$ICONSET_DIR" -o "$ICON_ICNS"
+    rm -rf "$(dirname "$ICONSET_DIR")"
+fi
+
+if [[ -f "$ICON_ICNS" ]]; then
+    cp "$ICON_ICNS" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'

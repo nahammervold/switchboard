@@ -1,0 +1,1137 @@
+//! Root Switchboard window state & layout.
+//!
+//! Ownership overview:
+//! - `workspaces`: ordered list of workspaces shown in the left sidebar.
+//! - `tab_meta`: serializable metadata (title, CWD, unread status) keyed by `TabId`.
+//! - `tab_sessions` & `tab_views`: live PTY sessions and GPUI `Entity<TerminalView>`
+//!   instances keyed by `TabId`. Keeping all `TerminalView` entities alive in a
+//!   `HashMap` means switching tabs or workspaces is instant and never restarts a shell.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, Styled, Window, div, px,
+};
+
+use crate::actions::{
+    CloseTab, JumpToUnread, NewTab, NewWorkspace, NextTab, NextWorkspace, PrevTab, PrevWorkspace,
+    Quit, SwitchWorkspace1, SwitchWorkspace2, SwitchWorkspace3, SwitchWorkspace4, SwitchWorkspace5,
+    SwitchWorkspace6, SwitchWorkspace7, SwitchWorkspace8, SwitchWorkspace9, ToggleSidebar,
+};
+use crate::models::{TabId, TabMetadata, Workspace, WorkspaceColor, WorkspaceId};
+use crate::services::persistence::{self, SavedSession, SavedTab, SavedWorkspace};
+use crate::services::platform;
+use crate::terminal::session::default_shell_name;
+use crate::terminal::{TerminalEvent, TerminalSession, TerminalView};
+use crate::theme::Theme;
+use crate::ui::sidebar::render_sidebar;
+use crate::ui::status_bar::render_status_bar;
+use crate::ui::tab_bar::render_tab_bar;
+
+/// Payload carried while dragging a workspace row in the left sidebar.
+#[derive(Clone)]
+pub struct DraggedWorkspace {
+    pub id: WorkspaceId,
+    pub label: String,
+}
+
+/// Payload carried while dragging a terminal tab in the top tab bar.
+#[derive(Clone)]
+pub struct DraggedTab {
+    pub id: TabId,
+    pub label: String,
+}
+
+/// Compact floating pill shown under the cursor during drag-and-drop.
+pub struct DragGhost {
+    label: String,
+}
+
+impl DragGhost {
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+        }
+    }
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(Theme::surface_active())
+            .border_1()
+            .border_color(Theme::accent())
+            .text_xs()
+            .text_color(Theme::text_primary())
+            .child(self.label.clone())
+    }
+}
+
+/// Identifies which workspace or tab is currently being renamed inline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenamingTarget {
+    Workspace(WorkspaceId),
+    Tab(TabId),
+}
+
+/// Returns the user's home directory (`~/`), avoiding `/` when macOS launches a `.app` bundle.
+fn default_start_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+}
+
+pub struct SwitchboardWindow {
+    pub workspaces: Vec<Workspace>,
+    pub active_workspace: Option<WorkspaceId>,
+    pub tab_meta: HashMap<TabId, TabMetadata>,
+    pub tab_sessions: HashMap<TabId, Arc<TerminalSession>>,
+    pub tab_views: HashMap<TabId, Entity<TerminalView>>,
+    pub sidebar_visible: bool,
+    pub renaming: Option<RenamingTarget>,
+    pub rename_buffer: String,
+    pub rename_selected_all: bool,
+    pub rename_focus: FocusHandle,
+    pending_rename_focus: bool,
+    restore_grace_until: HashMap<TabId, Instant>,
+    workspace_counter: usize,
+    unread_queue: VecDeque<TabId>,
+    events_tx: flume::Sender<TerminalEvent>,
+    root_focus: FocusHandle,
+}
+
+impl SwitchboardWindow {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (events_tx, events_rx) = flume::unbounded::<TerminalEvent>();
+
+        let mut this = Self {
+            workspaces: Vec::new(),
+            active_workspace: None,
+            tab_meta: HashMap::new(),
+            tab_sessions: HashMap::new(),
+            tab_views: HashMap::new(),
+            sidebar_visible: true,
+            renaming: None,
+            rename_buffer: String::new(),
+            rename_selected_all: false,
+            rename_focus: cx.focus_handle(),
+            pending_rename_focus: false,
+            restore_grace_until: HashMap::new(),
+            workspace_counter: 0,
+            unread_queue: VecDeque::new(),
+            events_tx,
+            root_focus: cx.focus_handle(),
+        };
+
+        // Restore previous session (workspaces, tabs, and CWDs), or start fresh in ~/.
+        if let Some(saved) = persistence::load_session().filter(|s| !s.workspaces.is_empty()) {
+            this.restore_session(saved, window, cx);
+        } else {
+            this.create_workspace(Some("Workspace 1".to_string()), window, cx);
+        }
+
+        // Flush live CWDs and session state whenever the window is closed via red button / OS.
+        let entity_for_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if let Some(entity) = entity_for_close.upgrade() {
+                entity.update(cx, |this, _| {
+                    this.refresh_all_cwds_sync();
+                    this.persist_session();
+                });
+            }
+            true
+        });
+
+        // Periodic background poller (every 2s) tracking shell CWDs and active agent sessions.
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+
+                // Collect (TabId, pid) pairs on the foreground thread.
+                let targets: Vec<(TabId, u32)> = match weak_self.read_with(cx, |this, _| {
+                    this.tab_sessions
+                        .iter()
+                        .filter_map(|(&tid, session)| session.child_pid().map(|pid| (tid, pid)))
+                        .collect()
+                }) {
+                    Ok(list) => list,
+                    Err(_) => break,
+                };
+
+                if targets.is_empty() {
+                    continue;
+                }
+
+                // Query OS process CWDs and active agent CLIs off the UI thread so rendering never stalls.
+                let (cwd_updates, agent_updates): (Vec<(TabId, PathBuf)>, Vec<(TabId, Option<String>)>) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let pids: Vec<u32> = targets.iter().map(|&(_, pid)| pid).collect();
+                        let agents_by_pid = platform::active_agent_resume_commands(&pids);
+
+                        let cwds = targets
+                            .iter()
+                            .filter_map(|&(tid, pid)| platform::process_cwd(pid).map(|p| (tid, p)))
+                            .collect();
+                        let agents = targets
+                            .iter()
+                            .map(|&(tid, pid)| (tid, agents_by_pid.get(&pid).cloned()))
+                            .collect();
+                        (cwds, agents)
+                    })
+                    .await;
+
+                let res = weak_self.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    this.restore_grace_until.retain(|_, deadline| *deadline > now);
+
+                    let mut changed = false;
+                    for (tid, path) in cwd_updates {
+                        if let Some(meta) = this.tab_meta.get_mut(&tid) {
+                            if meta.cwd.as_ref() != Some(&path) {
+                                meta.cwd = Some(path);
+                                changed = true;
+                            }
+                        }
+                    }
+                    for (tid, detected_cmd) in agent_updates {
+                        if let Some(meta) = this.tab_meta.get_mut(&tid) {
+                            let in_grace = this.restore_grace_until.contains_key(&tid);
+                            if detected_cmd.is_some() {
+                                // Agent is now running; clear grace period and record latest flags.
+                                this.restore_grace_until.remove(&tid);
+                                if meta.resume_command != detected_cmd {
+                                    meta.resume_command = detected_cmd;
+                                    changed = true;
+                                }
+                            } else if !in_grace && meta.resume_command.is_some() {
+                                meta.resume_command = None;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        this.persist_session();
+                        cx.notify();
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Background async task on GPUI's foreground executor drains PTY/OSC events cleanly.
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                // Drain at least one event (or wake periodically if idle) and batch bursts
+                // so fast `cat`/`cargo` output paints smoothly without flooding frames.
+                let first = match events_rx.recv_async().await {
+                    Ok(evt) => evt,
+                    Err(_) => break,
+                };
+
+                let mut batch = vec![first];
+                while let Ok(more) = events_rx.try_recv() {
+                    batch.push(more);
+                    if batch.len() >= 256 {
+                        break;
+                    }
+                }
+
+                let updated = weak_self.update(cx, |this, cx| {
+                    this.process_terminal_events(batch, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+
+                // Tiny coalesce window (~4ms) keeps 120fps smooth under heavy stdout floods.
+                cx.background_executor().timer(Duration::from_millis(4)).await;
+            }
+        })
+        .detach();
+
+        this
+    }
+
+    /// Processes a batch of PTY/OSC events from all running tabs.
+    fn process_terminal_events(&mut self, events: Vec<TerminalEvent>, cx: &mut Context<Self>) {
+        let active_tab = self.active_tab_id();
+        let mut notify_window = false;
+        let mut wakeup_tabs = Vec::new();
+
+        for event in events {
+            match event {
+                TerminalEvent::Wakeup(tab_id) => {
+                    if !wakeup_tabs.contains(&tab_id) {
+                        wakeup_tabs.push(tab_id);
+                    }
+                }
+                TerminalEvent::TitleChanged(tab_id, title) => {
+                    if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+                        if !meta.custom_title && !title.trim().is_empty() && meta.title != title {
+                            meta.title = title;
+                            notify_window = true;
+                        }
+                    }
+                }
+                TerminalEvent::CwdChanged(tab_id, path) => {
+                    if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+                        if meta.cwd.as_ref() != Some(&path) {
+                            meta.cwd = Some(path);
+                            self.persist_session();
+                            notify_window = true;
+                        }
+                    }
+                }
+                TerminalEvent::Notification(tab_id, message) => {
+                    if active_tab != Some(tab_id) {
+                        if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+                            meta.has_unread_notification = true;
+                            meta.last_notification = Some(message);
+                            self.push_unread(tab_id);
+                            notify_window = true;
+                        }
+                    }
+                }
+                TerminalEvent::Bell(tab_id) => {
+                    if active_tab != Some(tab_id) {
+                        if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+                            meta.has_unread_notification = true;
+                            if meta.last_notification.is_none() {
+                                meta.last_notification = Some("Bell alert".to_string());
+                            }
+                            self.push_unread(tab_id);
+                            notify_window = true;
+                        }
+                    }
+                }
+                TerminalEvent::Exited(tab_id) => {
+                    if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+                        meta.exited = true;
+                        notify_window = true;
+                    }
+                }
+            }
+        }
+
+        // Only repaint the active tab's TerminalView when its grid woke up.
+        if let Some(active) = active_tab {
+            if wakeup_tabs.contains(&active) {
+                if let Some(view) = self.tab_views.get(&active) {
+                    view.update(cx, |_, cx| cx.notify());
+                }
+            }
+        }
+
+        if notify_window {
+            cx.notify();
+        }
+    }
+
+    fn push_unread(&mut self, tab_id: TabId) {
+        self.unread_queue.retain(|&id| id != tab_id);
+        self.unread_queue.push_front(tab_id);
+    }
+
+    fn clear_unread(&mut self, tab_id: TabId) {
+        if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+            meta.has_unread_notification = false;
+            meta.last_notification = None;
+        }
+        self.unread_queue.retain(|&id| id != tab_id);
+    }
+
+    pub fn current_workspace(&self) -> Option<&Workspace> {
+        let active_id = self.active_workspace?;
+        self.workspaces.iter().find(|ws| ws.id == active_id)
+    }
+
+    pub fn active_tab_id(&self) -> Option<TabId> {
+        self.current_workspace().and_then(|ws| ws.active_tab)
+    }
+
+    /// Restores workspaces, tabs, custom titles, and saved CWDs from `session.json`.
+    fn restore_session(
+        &mut self,
+        saved: SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_visible = saved.sidebar_visible;
+        self.workspace_counter = saved.workspace_counter.max(saved.workspaces.len());
+
+        for saved_ws in saved.workspaces {
+            let ws = Workspace {
+                id: saved_ws.id,
+                name: saved_ws.name,
+                color: saved_ws.color,
+                tabs: Vec::new(),
+                active_tab: None,
+            };
+            let ws_id = ws.id;
+            self.workspaces.push(ws);
+
+            if saved_ws.tabs.is_empty() {
+                self.spawn_tab_in_workspace(ws_id, default_start_dir(), window, cx);
+            } else {
+                for saved_tab in saved_ws.tabs {
+                    let cwd = saved_tab
+                        .cwd
+                        .filter(|p| p.is_dir())
+                        .or_else(default_start_dir);
+                    self.spawn_restored_tab(
+                        ws_id,
+                        saved_tab.id,
+                        saved_tab.title,
+                        saved_tab.custom_title,
+                        cwd,
+                        saved_tab.resume_command,
+                        cx,
+                    );
+                }
+                if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                    if let Some(saved_active) = saved_ws.active_tab {
+                        if ws.tabs.contains(&saved_active) {
+                            ws.active_tab = Some(saved_active);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Select the previously active workspace & focus its active terminal.
+        let target_ws = saved
+            .active_workspace
+            .filter(|id| self.workspaces.iter().any(|w| w.id == *id))
+            .or_else(|| self.workspaces.first().map(|w| w.id));
+
+        if let Some(ws_id) = target_ws {
+            self.active_workspace = Some(ws_id);
+            if let Some(tab_id) = self.active_tab_id() {
+                self.focus_tab(tab_id, window, cx);
+            }
+        }
+    }
+
+    /// Synchronously refreshes live CWDs and active agent commands from OS processes
+    /// (called right before quitting).
+    pub fn refresh_all_cwds_sync(&mut self) {
+        let now = Instant::now();
+        let targets: Vec<(TabId, u32)> = self
+            .tab_sessions
+            .iter()
+            .filter_map(|(&tid, session)| session.child_pid().map(|pid| (tid, pid)))
+            .collect();
+        let pids: Vec<u32> = targets.iter().map(|&(_, pid)| pid).collect();
+        let agents_by_pid = platform::active_agent_resume_commands(&pids);
+
+        for (tab_id, pid) in targets {
+            if let Some(path) = platform::process_cwd(pid) {
+                if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+                    meta.cwd = Some(path);
+                }
+            }
+            if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+                let detected = agents_by_pid.get(&pid).cloned();
+                let in_grace = self
+                    .restore_grace_until
+                    .get(&tab_id)
+                    .is_some_and(|&deadline| deadline > now);
+                if detected.is_some() || !in_grace {
+                    meta.resume_command = detected;
+                }
+            }
+        }
+    }
+
+    /// Serializes current workspaces, tabs, custom titles, and CWDs to disk.
+    pub fn persist_session(&self) {
+        let saved = SavedSession {
+            workspaces: self
+                .workspaces
+                .iter()
+                .map(|ws| SavedWorkspace {
+                    id: ws.id,
+                    name: ws.name.clone(),
+                    color: ws.color,
+                    active_tab: ws.active_tab,
+                    tabs: ws
+                        .tabs
+                        .iter()
+                        .filter_map(|tid| {
+                            self.tab_meta.get(tid).map(|meta| SavedTab {
+                                id: meta.id,
+                                title: meta.title.clone(),
+                                custom_title: meta.custom_title,
+                                cwd: meta.cwd.clone(),
+                                resume_command: meta.resume_command.clone(),
+                            })
+                        })
+                        .collect(),
+                })
+                .collect(),
+            active_workspace: self.active_workspace,
+            sidebar_visible: self.sidebar_visible,
+            workspace_counter: self.workspace_counter,
+        };
+
+        if let Err(err) = persistence::save_session(&saved) {
+            eprintln!("[Switchboard] Failed to persist session: {err}");
+        }
+    }
+
+    /// Starts inline renaming for a workspace in the sidebar.
+    pub fn start_rename_workspace(
+        &mut self,
+        ws_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ws) = self.workspaces.iter().find(|w| w.id == ws_id) {
+            self.renaming = Some(RenamingTarget::Workspace(ws_id));
+            self.rename_buffer = ws.name.clone();
+            self.rename_selected_all = true;
+            self.pending_rename_focus = true;
+            window.focus(&self.rename_focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// Starts inline renaming for a tab in the top tab bar.
+    pub fn start_rename_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(meta) = self.tab_meta.get(&tab_id) {
+            self.renaming = Some(RenamingTarget::Tab(tab_id));
+            self.rename_buffer = meta.title.clone();
+            self.rename_selected_all = true;
+            self.pending_rename_focus = true;
+            window.focus(&self.rename_focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// Commits the current inline rename, persists, and returns focus to the active terminal.
+    pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.renaming.take() else {
+            return;
+        };
+        let new_name = self.rename_buffer.trim().to_string();
+        self.rename_buffer.clear();
+        self.rename_selected_all = false;
+
+        if !new_name.is_empty() {
+            match target {
+                RenamingTarget::Workspace(ws_id) => {
+                    if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                        ws.name = new_name;
+                    }
+                }
+                RenamingTarget::Tab(tab_id) => {
+                    if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+                        meta.title = new_name;
+                        meta.custom_title = true;
+                    }
+                }
+            }
+            self.persist_session();
+        }
+
+        if let Some(tab_id) = self.active_tab_id() {
+            self.focus_tab(tab_id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Cancels inline renaming without saving changes.
+    pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming.take().is_some() {
+            self.rename_buffer.clear();
+            self.rename_selected_all = false;
+            if let Some(tab_id) = self.active_tab_id() {
+                self.focus_tab(tab_id, window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Handles typing, select-all overwrite, backspace, paste, Enter, and Escape while inline-renaming.
+    pub fn handle_rename_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.renaming.is_none() {
+            return;
+        }
+        cx.stop_propagation();
+
+        let ks = &event.keystroke;
+        match ks.key.as_str() {
+            "enter" => {
+                self.commit_rename(window, cx);
+                return;
+            }
+            "escape" => {
+                self.cancel_rename(window, cx);
+                return;
+            }
+            "a" if ks.modifiers.platform => {
+                self.rename_selected_all = !self.rename_buffer.is_empty();
+                cx.notify();
+                return;
+            }
+            "left" | "right" | "end" => {
+                if self.rename_selected_all {
+                    self.rename_selected_all = false;
+                    cx.notify();
+                }
+                return;
+            }
+            "backspace" => {
+                if self.rename_selected_all || ks.modifiers.platform {
+                    self.rename_buffer.clear();
+                    self.rename_selected_all = false;
+                } else {
+                    self.rename_buffer.pop();
+                }
+                cx.notify();
+                return;
+            }
+            "space" if !ks.modifiers.platform && !ks.modifiers.control => {
+                if self.rename_selected_all {
+                    self.rename_buffer.clear();
+                    self.rename_selected_all = false;
+                }
+                self.rename_buffer.push(' ');
+                cx.notify();
+                return;
+            }
+            "v" if ks.modifiers.platform => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let single_line: String =
+                        text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    if self.rename_selected_all {
+                        self.rename_buffer.clear();
+                        self.rename_selected_all = false;
+                    }
+                    self.rename_buffer.push_str(&single_line);
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if !ks.modifiers.platform && !ks.modifiers.control {
+            if let Some(ch) = ks.key_char.as_deref().filter(|s| !s.is_empty()) {
+                if self.rename_selected_all {
+                    self.rename_buffer.clear();
+                    self.rename_selected_all = false;
+                }
+                self.rename_buffer.push_str(ch);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Creates a new workspace with an initial terminal tab and focuses it.
+    pub fn create_workspace(
+        &mut self,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename(window, cx);
+        self.workspace_counter += 1;
+        let ws_name = name.unwrap_or_else(|| format!("Workspace {}", self.workspace_counter));
+        let color = WorkspaceColor::from_index(self.workspace_counter.saturating_sub(1));
+        let ws = Workspace::new(ws_name, color);
+        let ws_id = ws.id;
+        self.workspaces.push(ws);
+        self.active_workspace = Some(ws_id);
+
+        let initial_cwd = default_start_dir();
+        self.spawn_tab_in_workspace(ws_id, initial_cwd, window, cx);
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Creates a new terminal tab inside the currently active workspace, inheriting its CWD.
+    pub fn create_tab_in_active_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
+        let Some(ws_id) = self.active_workspace else {
+            self.create_workspace(None, window, cx);
+            return;
+        };
+        let inherited_cwd = self
+            .active_tab_id()
+            .and_then(|tid| self.tab_meta.get(&tid))
+            .and_then(|m| m.cwd.clone())
+            .or_else(default_start_dir);
+
+        self.spawn_tab_in_workspace(ws_id, inherited_cwd, window, cx);
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn spawn_restored_tab(
+        &mut self,
+        ws_id: WorkspaceId,
+        tab_id: TabId,
+        title: String,
+        custom_title: bool,
+        cwd: Option<PathBuf>,
+        resume_command: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut meta = TabMetadata::new(title, cwd.clone());
+        meta.id = tab_id;
+        meta.custom_title = custom_title;
+        meta.resume_command = resume_command.clone();
+
+        match TerminalSession::spawn(tab_id, cwd, 100, 32, self.events_tx.clone()) {
+            Ok(session) => {
+                let session = Arc::new(session);
+                let view = cx.new(|cx| TerminalView::new(Arc::clone(&session), cx));
+
+                if let Some(cmd) = resume_command {
+                    self.restore_grace_until
+                        .insert(tab_id, Instant::now() + Duration::from_secs(6));
+                    let session_for_resume = Arc::clone(&session);
+                    let timer = cx.background_executor().timer(Duration::from_millis(350));
+                    cx.background_executor()
+                        .spawn(async move {
+                            // Brief pause so the interactive shell loads rc files cleanly.
+                            timer.await;
+                            let line = format!("{cmd}\r");
+                            session_for_resume.write_bytes(line.as_bytes());
+                        })
+                        .detach();
+                }
+
+                self.tab_meta.insert(tab_id, meta);
+                self.tab_sessions.insert(tab_id, session);
+                self.tab_views.insert(tab_id, view);
+
+                if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                    ws.add_tab(tab_id);
+                }
+            }
+            Err(err) => {
+                eprintln!("[Switchboard] Failed to restore terminal tab: {err}");
+            }
+        }
+    }
+
+    fn spawn_tab_in_workspace(
+        &mut self,
+        ws_id: WorkspaceId,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let meta = TabMetadata::new(default_shell_name(), cwd.clone());
+        let tab_id = meta.id;
+
+        match TerminalSession::spawn(tab_id, cwd, 100, 32, self.events_tx.clone()) {
+            Ok(session) => {
+                let session = Arc::new(session);
+                let view = cx.new(|cx| TerminalView::new(Arc::clone(&session), cx));
+                let focus_handle = view.read(cx).focus_handle(cx);
+
+                self.tab_meta.insert(tab_id, meta);
+                self.tab_sessions.insert(tab_id, session);
+                self.tab_views.insert(tab_id, view);
+
+                if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                    ws.add_tab(tab_id);
+                }
+
+                window.focus(&focus_handle, cx);
+            }
+            Err(err) => {
+                eprintln!("[Switchboard] Failed to spawn terminal tab: {err}");
+            }
+        }
+    }
+
+    pub fn select_workspace(
+        &mut self,
+        ws_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename(window, cx);
+        if self.active_workspace == Some(ws_id) {
+            if let Some(tab_id) = self.active_tab_id() {
+                self.focus_tab(tab_id, window, cx);
+            }
+            return;
+        }
+        if self.workspaces.iter().any(|ws| ws.id == ws_id) {
+            self.active_workspace = Some(ws_id);
+            if let Some(tab_id) = self.active_tab_id() {
+                self.clear_unread(tab_id);
+                self.focus_tab(tab_id, window, cx);
+            }
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    pub fn select_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
+        if self.active_tab_id() == Some(tab_id) {
+            self.focus_tab(tab_id, window, cx);
+            return;
+        }
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.tabs.contains(&tab_id)) {
+            self.active_workspace = Some(ws.id);
+            ws.active_tab = Some(tab_id);
+            self.clear_unread(tab_id);
+            self.focus_tab(tab_id, window, cx);
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    pub fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let mut owning_ws_id = None;
+        for ws in &mut self.workspaces {
+            if ws.tabs.contains(&tab_id) {
+                ws.remove_tab(tab_id);
+                owning_ws_id = Some(ws.id);
+                break;
+            }
+        }
+
+        self.tab_meta.remove(&tab_id);
+        self.tab_sessions.remove(&tab_id);
+        self.tab_views.remove(&tab_id);
+        self.restore_grace_until.remove(&tab_id);
+        self.unread_queue.retain(|&id| id != tab_id);
+
+        // If the workspace became empty: close it if other workspaces exist, else open a fresh tab.
+        if let Some(ws_id) = owning_ws_id {
+            let is_empty = self
+                .workspaces
+                .iter()
+                .find(|w| w.id == ws_id)
+                .map(|w| w.tabs.is_empty())
+                .unwrap_or(false);
+
+            if is_empty {
+                if self.workspaces.len() > 1 {
+                    self.close_workspace(ws_id, window, cx);
+                    return;
+                } else {
+                    self.spawn_tab_in_workspace(ws_id, default_start_dir(), window, cx);
+                }
+            } else if let Some(next_tab) = self.active_tab_id() {
+                self.focus_tab(next_tab, window, cx);
+            }
+        }
+
+        self.persist_session();
+        cx.notify();
+    }
+
+    pub fn close_workspace(
+        &mut self,
+        ws_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspaces.len() <= 1 {
+            return;
+        }
+        if let Some(pos) = self.workspaces.iter().position(|w| w.id == ws_id) {
+            let removed = self.workspaces.remove(pos);
+            for tab_id in removed.tabs {
+                self.tab_meta.remove(&tab_id);
+                self.tab_sessions.remove(&tab_id);
+                self.tab_views.remove(&tab_id);
+                self.restore_grace_until.remove(&tab_id);
+                self.unread_queue.retain(|&id| id != tab_id);
+            }
+
+            if self.active_workspace == Some(ws_id) {
+                let next_idx = pos.min(self.workspaces.len() - 1);
+                let next_ws_id = self.workspaces[next_idx].id;
+                self.select_workspace(next_ws_id, window, cx);
+                return;
+            }
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Reorders workspaces in the sidebar when a workspace is dropped onto another.
+    pub fn reorder_workspace(
+        &mut self,
+        dragged_id: WorkspaceId,
+        target_id: WorkspaceId,
+        cx: &mut Context<Self>,
+    ) {
+        if dragged_id == target_id {
+            return;
+        }
+        let Some(from_idx) = self.workspaces.iter().position(|w| w.id == dragged_id) else {
+            return;
+        };
+        let Some(to_idx) = self.workspaces.iter().position(|w| w.id == target_id) else {
+            return;
+        };
+        let ws = self.workspaces.remove(from_idx);
+        self.workspaces.insert(to_idx, ws);
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Reorders tabs within the active workspace when a tab is dropped onto another tab.
+    pub fn reorder_tab(&mut self, dragged_id: TabId, target_id: TabId, cx: &mut Context<Self>) {
+        if dragged_id == target_id {
+            return;
+        }
+        let Some(active_ws_id) = self.active_workspace else {
+            return;
+        };
+        let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == active_ws_id) else {
+            return;
+        };
+        let Some(from_idx) = ws.tabs.iter().position(|&id| id == dragged_id) else {
+            return;
+        };
+        let Some(to_idx) = ws.tabs.iter().position(|&id| id == target_id) else {
+            return;
+        };
+        let tab = ws.tabs.remove(from_idx);
+        ws.tabs.insert(to_idx, tab);
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Moves a dragged tab into another workspace when dropped onto a sidebar workspace row.
+    pub fn move_tab_to_workspace(
+        &mut self,
+        tab_id: TabId,
+        target_ws_id: WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_ws_id) = self
+            .workspaces
+            .iter()
+            .find(|w| w.tabs.contains(&tab_id))
+            .map(|w| w.id)
+        else {
+            return;
+        };
+        if source_ws_id == target_ws_id {
+            return;
+        }
+
+        if let Some(src) = self.workspaces.iter_mut().find(|w| w.id == source_ws_id) {
+            src.remove_tab(tab_id);
+        }
+        if let Some(dst) = self.workspaces.iter_mut().find(|w| w.id == target_ws_id) {
+            dst.add_tab(tab_id);
+        }
+
+        // Keep source workspace non-empty or remove it if another workspace exists.
+        let src_empty = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == source_ws_id)
+            .map(|w| w.tabs.is_empty())
+            .unwrap_or(false);
+        if src_empty && self.workspaces.len() > 1 {
+            self.workspaces.retain(|w| w.id != source_ws_id);
+        }
+
+        self.select_tab(tab_id, window, cx);
+    }
+
+    fn focus_tab(&self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.tab_views.get(&tab_id) {
+            let handle = view.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+    }
+
+    fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws) = self.current_workspace() else {
+            return;
+        };
+        if ws.tabs.len() <= 1 {
+            return;
+        }
+        let current_idx = ws
+            .active_tab
+            .and_then(|active| ws.tabs.iter().position(|&id| id == active))
+            .unwrap_or(0);
+        let len = ws.tabs.len() as isize;
+        let next_idx = (current_idx as isize + delta).rem_euclid(len) as usize;
+        let next_tab = ws.tabs[next_idx];
+        self.select_tab(next_tab, window, cx);
+    }
+
+    fn cycle_workspace(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspaces.len() <= 1 {
+            return;
+        }
+        let current_idx = self
+            .active_workspace
+            .and_then(|active| self.workspaces.iter().position(|w| w.id == active))
+            .unwrap_or(0);
+        let len = self.workspaces.len() as isize;
+        let next_idx = (current_idx as isize + delta).rem_euclid(len) as usize;
+        let next_ws = self.workspaces[next_idx].id;
+        self.select_workspace(next_ws, window, cx);
+    }
+
+    fn switch_workspace_by_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspaces.get(idx) {
+            let ws_id = ws.id;
+            self.select_workspace(ws_id, window, cx);
+        }
+    }
+
+    fn jump_to_unread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(tab_id) = self.unread_queue.pop_front() {
+            if self.tab_meta.contains_key(&tab_id) {
+                self.select_tab(tab_id, window, cx);
+                return;
+            }
+        }
+    }
+}
+
+impl Focusable for SwitchboardWindow {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.root_focus.clone()
+    }
+}
+
+impl Render for SwitchboardWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_rename_focus {
+            self.pending_rename_focus = false;
+            window.focus(&self.rename_focus, cx);
+        }
+
+        let active_terminal = self
+            .active_tab_id()
+            .and_then(|tid| self.tab_views.get(&tid).cloned());
+
+        div()
+            .id("switchboard-root")
+            .flex()
+            .flex_row()
+            .size_full()
+            .bg(Theme::terminal_bg())
+            .text_color(Theme::text_primary())
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::handle_rename_key_down))
+            .on_action(cx.listener(|this, _: &NewWorkspace, window, cx| {
+                this.create_workspace(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.create_tab_in_active_workspace(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if let Some(tab_id) = this.active_tab_id() {
+                    this.close_tab(tab_id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.cycle_tab(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+                this.cycle_tab(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextWorkspace, window, cx| {
+                this.cycle_workspace(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevWorkspace, window, cx| {
+                this.cycle_workspace(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace1, window, cx| {
+                this.switch_workspace_by_index(0, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace2, window, cx| {
+                this.switch_workspace_by_index(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace3, window, cx| {
+                this.switch_workspace_by_index(2, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace4, window, cx| {
+                this.switch_workspace_by_index(3, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace5, window, cx| {
+                this.switch_workspace_by_index(4, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace6, window, cx| {
+                this.switch_workspace_by_index(5, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace7, window, cx| {
+                this.switch_workspace_by_index(6, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace8, window, cx| {
+                this.switch_workspace_by_index(7, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwitchWorkspace9, window, cx| {
+                this.switch_workspace_by_index(8, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToUnread, window, cx| {
+                this.jump_to_unread(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
+                this.sidebar_visible = !this.sidebar_visible;
+                this.persist_session();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Quit, _window, cx| {
+                this.refresh_all_cwds_sync();
+                this.persist_session();
+                cx.quit();
+            }))
+            .when(self.sidebar_visible, |el| el.child(render_sidebar(self, cx)))
+            .child(
+                // Right main column: Top Tab Bar + Full-Bleed Terminal + Bottom Status Bar.
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .child(render_tab_bar(self, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .min_h_0()
+                            .bg(Theme::terminal_bg())
+                            .when_some(active_terminal, |el, term_view| el.child(term_view)),
+                    )
+                    .child(render_status_bar(self)),
+            )
+    }
+}

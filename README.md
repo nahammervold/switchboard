@@ -15,6 +15,7 @@ Switchboard enforces one simple layout rule: **workspaces in the sidebar, tabs a
 - **Agent & Terminal Notifications**: Streams raw PTY output through an OSC/BEL scanner (`OSC 7` CWD, `OSC 9` / `99` / `777` notifications, and `BEL`) to surface unread badges on inactive workspaces and tabs, with one-shortcut jump (`⌘⇧U`) to the latest alert and rate-limited native OS desktop notifications when unfocused.
 - **Live Git Context Badges**: Polls Git branch and dirty state (`main*`, detached `@hash`) in the background (with `--no-optional-locks`) and displays it in both the workspace sidebar and bottom status bar.
 - **Zsh Shell Integration**: Includes `Scripts/shell-integration.zsh` for instant `OSC 7` working-directory updates and automatic `OSC 9` completion alerts for long-running commands.
+- **Per-Tab Workflow & Checklist Drawer (`⌘⇧L`)**: Collapsible right-hand rail per tab with checkable & runnable steps, Paste Only vs. Run Immediately modes (per-step or workflow default), `⌘⇧R` run-next-step, tab progress pills, inline step creation, and editable TOML configs (`workflows.toml` global + `.switchboard/workflows.toml` per-repo overrides that auto-reload on save).
 - **Native macOS `.app` Bundling**: Includes a helper script (`Scripts/bundle-macos.sh`) to generate `AppIcon.icns` from `assets/AppIcon.png` and package a standalone `Switchboard.app` with native menus, Dock icon, and `⌘` shortcuts.
 
 ---
@@ -31,6 +32,8 @@ Switchboard enforces one simple layout rule: **workspaces in the sidebar, tabs a
 | `⌘⇧[` / `⌘⇧]` | Previous / Next Tab |
 | `⌘⇧U` | Jump to latest unread notification |
 | `⌘B` | Toggle Workspace Sidebar |
+| `⌘⇧L` | Toggle Per-Tab Workflow Drawer |
+| `⌘⇧R` | Run / Paste Next Workflow Step |
 | `⌘C` / `⌘V` | Copy selection / Paste clipboard |
 | `⌘K` | Clear terminal scrollback |
 | `⌘Q` | Quit Switchboard |
@@ -91,6 +94,32 @@ cargo test
 
 ---
 
+## Workflows Configuration (`workflows.toml`)
+
+Switchboard loads reusable workflow templates from two locations and merges them automatically (repo workflows override global ones with the same name):
+
+- **Global**: `~/Library/Application Support/dev.switchboard.Switchboard/workflows.toml` (macOS) / `~/.local/share/switchboard/workflows.toml` (Linux)
+- **Per-repo (optional)**: `.switchboard/workflows.toml` in the active tab's Git repository
+
+```toml
+[[workflows]]
+name = "PR Ship Checklist"
+default_mode = "paste" # "paste" (safe default) or "run" (presses Enter)
+
+[[workflows.steps]]
+title = "Check git status"
+command = "git status -s"
+mode = "run"
+
+[[workflows.steps]]
+title = "Run test suite"
+command = "cargo test"
+```
+
+Changes saved in your editor reload automatically when Switchboard regains focus (or via `↻` in the drawer).
+
+---
+
 ## Session Persistence
 
 Switchboard stores session state in the standard OS application data directory via the `directories` crate:
@@ -118,6 +147,7 @@ switchboard/
     ├── theme.rs               # Color palette & UI styling tokens
     ├── models/
     │   ├── context.rs         # Live workspace context models (GitStatus)
+    │   ├── workflow.rs        # Per-tab workflow checklists & TOML template models
     │   ├── workspace.rs       # Workspace, WorkspaceGroup, WorkspaceColor, WorkspaceIcon
     │   └── tab.rs             # TabMetadata, TabId, compact CWD formatting
     ├── terminal/
@@ -130,11 +160,13 @@ switchboard/
     │   ├── context_monitor.rs # Background Git status inspection (--porcelain=v2)
     │   ├── notifications.rs   # Native desktop notifications with per-tab throttling
     │   ├── persistence.rs     # Atomic JSON save/load for session.json
-    │   └── platform.rs        # OS-specific CWD lookup & coding-agent resume detection
+    │   ├── platform.rs        # OS-specific CWD lookup & coding-agent resume detection
+    │   └── workflows.rs       # Global & repo workflows.toml loader, merger, and saver
     └── ui/
         ├── main_window.rs     # Root window state, drag-and-drop, rename, event loop
         ├── sidebar.rs         # Workspace list, unread alerts, shortcut hints
-        ├── tab_bar.rs         # Top tab strip & sidebar toggle
+        ├── tab_bar.rs         # Top tab strip, workflow progress pills & toggles
+        ├── workflow_drawer.rs # Collapsible right-hand per-tab workflow & template drawer
         ├── status_bar.rs      # Bottom strip (workspace, CWD, grid size, alerts)
         └── tooltip.rs         # Hover tooltips with shortcut badges
 ```
@@ -145,5 +177,4 @@ switchboard/
 
 Planned features next up for Switchboard:
 
-- **Per-Tab Workflow & Checklist Drawer (`⌘⇧L`)**: Collapsible right-hand rail per tab with checkable & runnable steps, Paste Only vs. Run Immediately modes, `⌘⇧R` run-next-step, tab progress pills, and reusable templates (`templates.json`).
 - **Command Palette & Preferences**: Fuzzy workspace/tab/template switcher, `preferences.json` UI (font, theme, default shell), `⌘+Click` URL opening, and busy-tab close confirmation.

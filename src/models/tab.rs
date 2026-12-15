@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::TabWorkflow;
+
 /// Strongly-typed identifier for an individual terminal tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub Uuid);
@@ -37,6 +39,9 @@ pub struct TabMetadata {
     /// Resume command for an active coding agent session (e.g. `agy --continue`), if any.
     #[serde(default)]
     pub resume_command: Option<String>,
+    /// Active per-tab workflow checklist & runnable steps, if attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<TabWorkflow>,
 }
 
 impl TabMetadata {
@@ -50,6 +55,7 @@ impl TabMetadata {
             last_notification: None,
             exited: false,
             resume_command: None,
+            workflow: None,
         }
     }
 

@@ -5,10 +5,15 @@
 
 pub mod context;
 pub mod tab;
+pub mod workflow;
 pub mod workspace;
 
 pub use context::GitStatus;
 pub use tab::{TabId, TabMetadata};
+pub use workflow::{
+    LoadedWorkflowTemplate, StepExecutionMode, TabWorkflow, WorkflowSource, WorkflowStep,
+    WorkflowStepId, WorkflowTemplate, WorkflowTemplateStep,
+};
 pub use workspace::{
     Workspace, WorkspaceColor, WorkspaceGroup, WorkspaceGroupId, WorkspaceIcon, WorkspaceId,
 };

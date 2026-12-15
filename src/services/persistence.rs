@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use crate::models::{TabId, WorkspaceColor, WorkspaceGroupId, WorkspaceIcon, WorkspaceId};
+use crate::models::{
+    TabId, TabWorkflow, WorkspaceColor, WorkspaceGroupId, WorkspaceIcon, WorkspaceId,
+};
 
 /// Complete serializable snapshot of Switchboard's workspace & tab layout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +22,8 @@ pub struct SavedSession {
     pub workspaces: Vec<SavedWorkspace>,
     pub active_workspace: Option<WorkspaceId>,
     pub sidebar_visible: bool,
+    #[serde(default)]
+    pub workflow_drawer_visible: bool,
     pub workspace_counter: usize,
 }
 
@@ -54,6 +58,8 @@ pub struct SavedTab {
     pub cwd: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<TabWorkflow>,
 }
 
 /// Returns the path to `session.json` in the user's OS data directory.
@@ -114,10 +120,12 @@ mod tests {
                     custom_title: true,
                     cwd: Some(PathBuf::from("/Users/nick/git/switchboard")),
                     resume_command: Some("agy --continue".to_string()),
+                    workflow: None,
                 }],
             }],
             active_workspace: Some(ws_id),
             sidebar_visible: true,
+            workflow_drawer_visible: true,
             workspace_counter: 2,
         };
 

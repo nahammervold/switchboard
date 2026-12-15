@@ -4,3 +4,4 @@ pub mod context_monitor;
 pub mod notifications;
 pub mod persistence;
 pub mod platform;
+pub mod workflows;

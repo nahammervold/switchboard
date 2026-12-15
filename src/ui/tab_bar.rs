@@ -196,6 +196,28 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                                 })
                                 .into_any_element()
                         })
+                        .when_some(
+                            meta.workflow.as_ref().filter(|wf| !wf.steps.is_empty()),
+                            |el, wf| {
+                                let (done, total) = wf.progress();
+                                let complete = done == total;
+                                el.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded(px(99.0))
+                                        .bg(Theme::terminal_bg())
+                                        .text_xs()
+                                        .text_color(if complete {
+                                            Theme::accent()
+                                        } else {
+                                            Theme::text_muted()
+                                        })
+                                        .flex_shrink_0()
+                                        .child(format!("{done}/{total}")),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .id(ElementId::Name(format!("tab-close-{}", tab_id.0).into()))
@@ -250,5 +272,41 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                 .on_mouse_down(MouseButton::Left, |_, window, _| {
                     window.start_window_move();
                 }),
+        )
+        .child(
+            // Right-hand workflow drawer toggle button (⌘⇧L).
+            div()
+                .id("toggle-workflow-drawer-btn")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .flex_shrink_0()
+                .text_xs()
+                .bg(if app.workflow_drawer_visible {
+                    Theme::surface_active()
+                } else {
+                    Theme::chrome_bg()
+                })
+                .text_color(if app.workflow_drawer_visible {
+                    Theme::accent()
+                } else {
+                    Theme::text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(Theme::surface_active())
+                        .text_color(Theme::text_primary())
+                })
+                .tooltip(Tooltip::with_shortcut("Workflow Checklist", "⌘⇧L"))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.toggle_workflow_drawer(cx);
+                    }),
+                )
+                .child("☑"),
         )
 }

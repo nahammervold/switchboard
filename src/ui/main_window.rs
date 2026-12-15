@@ -20,11 +20,13 @@ use gpui::{
 
 use crate::actions::{
     CloseTab, JumpToUnread, NewTab, NewWorkspace, NextTab, NextWorkspace, PrevTab, PrevWorkspace,
-    Quit, SwitchWorkspace1, SwitchWorkspace2, SwitchWorkspace3, SwitchWorkspace4, SwitchWorkspace5,
-    SwitchWorkspace6, SwitchWorkspace7, SwitchWorkspace8, SwitchWorkspace9, ToggleSidebar,
+    Quit, RunNextWorkflowStep, SwitchWorkspace1, SwitchWorkspace2, SwitchWorkspace3,
+    SwitchWorkspace4, SwitchWorkspace5, SwitchWorkspace6, SwitchWorkspace7, SwitchWorkspace8,
+    SwitchWorkspace9, ToggleSidebar, ToggleWorkflowDrawer,
 };
 use crate::models::{
-    GitStatus, TabId, TabMetadata, Workspace, WorkspaceColor, WorkspaceGroup, WorkspaceGroupId,
+    GitStatus, LoadedWorkflowTemplate, StepExecutionMode, TabId, TabMetadata, TabWorkflow,
+    WorkflowStep, WorkflowStepId, Workspace, WorkspaceColor, WorkspaceGroup, WorkspaceGroupId,
     WorkspaceIcon, WorkspaceId,
 };
 use crate::services::context_monitor;
@@ -33,12 +35,14 @@ use crate::services::persistence::{
     self, SavedSession, SavedTab, SavedWorkspace, SavedWorkspaceGroup,
 };
 use crate::services::platform;
+use crate::services::workflows;
 use crate::terminal::session::default_shell_name;
 use crate::terminal::{TerminalEvent, TerminalSession, TerminalView};
 use crate::theme::Theme;
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::status_bar::render_status_bar;
 use crate::ui::tab_bar::render_tab_bar;
+use crate::ui::workflow_drawer::render_workflow_drawer;
 
 /// Payload carried while dragging a workspace row in the left sidebar.
 #[derive(Clone)]
@@ -82,6 +86,13 @@ impl Render for DragGhost {
     }
 }
 
+/// Identifies which field is focused in the inline "Add Step" composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowDraftField {
+    Title,
+    Command,
+}
+
 /// Identifies which workspace, group, or tab is currently being renamed inline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenamingTarget {
@@ -108,6 +119,18 @@ pub struct SwitchboardWindow {
     pub tab_sessions: HashMap<TabId, Arc<TerminalSession>>,
     pub tab_views: HashMap<TabId, Entity<TerminalView>>,
     pub sidebar_visible: bool,
+    pub workflow_drawer_visible: bool,
+    pub workflow_templates: Vec<LoadedWorkflowTemplate>,
+    pub workflow_global_path: Option<PathBuf>,
+    pub workflow_repo_path: Option<PathBuf>,
+    pub workflow_config_error: Option<String>,
+    pub workflow_status_notice: Option<String>,
+    pub adding_workflow_step: bool,
+    pub step_draft_title: String,
+    pub step_draft_command: String,
+    pub step_draft_field: WorkflowDraftField,
+    pub step_draft_focus: FocusHandle,
+    pending_step_draft_focus: bool,
     pub renaming: Option<RenamingTarget>,
     pub rename_buffer: String,
     pub rename_selected_all: bool,
@@ -136,6 +159,18 @@ impl SwitchboardWindow {
             tab_sessions: HashMap::new(),
             tab_views: HashMap::new(),
             sidebar_visible: true,
+            workflow_drawer_visible: false,
+            workflow_templates: Vec::new(),
+            workflow_global_path: None,
+            workflow_repo_path: None,
+            workflow_config_error: None,
+            workflow_status_notice: None,
+            adding_workflow_step: false,
+            step_draft_title: String::new(),
+            step_draft_command: String::new(),
+            step_draft_field: WorkflowDraftField::Title,
+            step_draft_focus: cx.focus_handle(),
+            pending_step_draft_focus: false,
             renaming: None,
             rename_buffer: String::new(),
             rename_selected_all: false,
@@ -150,9 +185,14 @@ impl SwitchboardWindow {
             root_focus: cx.focus_handle(),
         };
 
-        // Track window focus so desktop notifications only fire when Switchboard is unfocused.
-        cx.observe_window_activation(window, |this, window, _cx| {
-            this.window_is_active = window.is_window_active();
+        // Track window focus so desktop notifications only fire when unfocused,
+        // and auto-reload workflows.toml when returning from an external editor.
+        cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            this.window_is_active = active;
+            if active && this.workflow_drawer_visible {
+                this.reload_workflow_configs(cx);
+            }
         })
         .detach();
 
@@ -162,6 +202,7 @@ impl SwitchboardWindow {
         } else {
             this.create_workspace(Some("Workspace 1".to_string()), window, cx);
         }
+        this.reload_workflow_configs(cx);
 
         // Flush live CWDs and session state whenever the window is closed via red button / OS.
         let entity_for_close = cx.entity().downgrade();
@@ -567,6 +608,7 @@ impl SwitchboardWindow {
         cx: &mut Context<Self>,
     ) {
         self.sidebar_visible = saved.sidebar_visible;
+        self.workflow_drawer_visible = saved.workflow_drawer_visible;
         self.workspace_counter = saved.workspace_counter.max(saved.workspaces.len());
         self.groups = saved
             .groups
@@ -609,6 +651,7 @@ impl SwitchboardWindow {
                         saved_tab.custom_title,
                         cwd,
                         saved_tab.resume_command,
+                        saved_tab.workflow,
                         cx,
                     );
                 }
@@ -699,6 +742,7 @@ impl SwitchboardWindow {
                                 custom_title: meta.custom_title,
                                 cwd: meta.cwd.clone(),
                                 resume_command: meta.resume_command.clone(),
+                                workflow: meta.workflow.clone(),
                             })
                         })
                         .collect(),
@@ -706,6 +750,7 @@ impl SwitchboardWindow {
                 .collect(),
             active_workspace: self.active_workspace,
             sidebar_visible: self.sidebar_visible,
+            workflow_drawer_visible: self.workflow_drawer_visible,
             workspace_counter: self.workspace_counter,
         };
 
@@ -1091,12 +1136,14 @@ impl SwitchboardWindow {
         custom_title: bool,
         cwd: Option<PathBuf>,
         resume_command: Option<String>,
+        workflow: Option<TabWorkflow>,
         cx: &mut Context<Self>,
     ) {
         let mut meta = TabMetadata::new(title, cwd.clone());
         meta.id = tab_id;
         meta.custom_title = custom_title;
         meta.resume_command = resume_command.clone();
+        meta.workflow = workflow;
 
         match TerminalSession::spawn(tab_id, cwd, 100, 32, self.events_tx.clone()) {
             Ok(session) => {
@@ -1196,6 +1243,9 @@ impl SwitchboardWindow {
                 self.clear_unread(tab_id);
                 self.focus_tab(tab_id, window, cx);
             }
+            if self.workflow_drawer_visible {
+                self.reload_workflow_configs(cx);
+            }
             self.persist_session();
             cx.notify();
         }
@@ -1219,6 +1269,9 @@ impl SwitchboardWindow {
             }
             self.clear_unread(tab_id);
             self.focus_tab(tab_id, window, cx);
+            if self.workflow_drawer_visible {
+                self.reload_workflow_configs(cx);
+            }
             self.persist_session();
             cx.notify();
         }
@@ -1450,6 +1503,439 @@ impl SwitchboardWindow {
             }
         }
     }
+
+    /// Returns a reference to the active tab's workflow, if attached.
+    pub fn active_workflow(&self) -> Option<&TabWorkflow> {
+        let tab_id = self.active_tab_id()?;
+        self.tab_meta.get(&tab_id)?.workflow.as_ref()
+    }
+
+    /// Reloads global and optional per-repo `workflows.toml` templates for the active tab's CWD.
+    pub fn reload_workflow_configs(&mut self, cx: &mut Context<Self>) {
+        let cwd = self
+            .active_tab_id()
+            .and_then(|tid| self.tab_meta.get(&tid))
+            .and_then(|m| m.cwd.clone());
+        let snapshot = workflows::load_workflows_for_cwd(cwd.as_deref());
+        self.workflow_templates = snapshot.templates;
+        self.workflow_global_path = snapshot.global_path;
+        self.workflow_repo_path = snapshot.repo_path;
+        self.workflow_config_error = snapshot.error;
+        cx.notify();
+    }
+
+    /// Toggles the right-hand per-tab workflow drawer (`⌘⇧L`).
+    pub fn toggle_workflow_drawer(&mut self, cx: &mut Context<Self>) {
+        self.workflow_drawer_visible = !self.workflow_drawer_visible;
+        self.workflow_status_notice = None;
+        if self.workflow_drawer_visible {
+            self.reload_workflow_configs(cx);
+        } else {
+            self.adding_workflow_step = false;
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Applies a loaded workflow template to the currently active terminal tab.
+    pub fn apply_workflow_template(&mut self, template_idx: usize, cx: &mut Context<Self>) {
+        let Some(loaded) = self.workflow_templates.get(template_idx).cloned() else {
+            return;
+        };
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+            meta.workflow = Some(TabWorkflow::from_template(&loaded.template));
+            self.workflow_status_notice = None;
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    /// Removes the attached workflow from the active tab.
+    pub fn clear_active_workflow(&mut self, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(meta) = self.tab_meta.get_mut(&tab_id) {
+            meta.workflow = None;
+            self.adding_workflow_step = false;
+            self.workflow_status_notice = None;
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    /// Toggles the default execution mode (`Paste` <-> `Run`) on the active tab's workflow.
+    pub fn toggle_workflow_default_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(wf) = self
+            .tab_meta
+            .get_mut(&tab_id)
+            .and_then(|m| m.workflow.as_mut())
+        {
+            wf.default_mode = wf.default_mode.toggled();
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    /// Toggles the completed checkbox for a single workflow step.
+    pub fn toggle_workflow_step_done(&mut self, step_id: WorkflowStepId, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(step) = self
+            .tab_meta
+            .get_mut(&tab_id)
+            .and_then(|m| m.workflow.as_mut())
+            .and_then(|wf| wf.steps.iter_mut().find(|s| s.id == step_id))
+        {
+            step.done = !step.done;
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    /// Toggles a single step's effective execution mode (`Paste` <-> `Run`).
+    pub fn toggle_workflow_step_mode(&mut self, step_id: WorkflowStepId, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(wf) = self
+            .tab_meta
+            .get_mut(&tab_id)
+            .and_then(|m| m.workflow.as_mut())
+        {
+            let default_mode = wf.default_mode;
+            if let Some(step) = wf.steps.iter_mut().find(|s| s.id == step_id) {
+                let next = step.effective_mode(default_mode).toggled();
+                step.mode = Some(next);
+                self.persist_session();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Moves a workflow step up (`delta = -1`) or down (`delta = 1`).
+    pub fn move_workflow_step(
+        &mut self,
+        step_id: WorkflowStepId,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(wf) = self
+            .tab_meta
+            .get_mut(&tab_id)
+            .and_then(|m| m.workflow.as_mut())
+        {
+            let Some(pos) = wf.steps.iter().position(|s| s.id == step_id) else {
+                return;
+            };
+            let target = pos as isize + delta;
+            if target >= 0 && (target as usize) < wf.steps.len() {
+                wf.steps.swap(pos, target as usize);
+                self.persist_session();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Deletes a single step from the active tab's workflow.
+    pub fn delete_workflow_step(&mut self, step_id: WorkflowStepId, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(wf) = self
+            .tab_meta
+            .get_mut(&tab_id)
+            .and_then(|m| m.workflow.as_mut())
+        {
+            wf.steps.retain(|s| s.id != step_id);
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    /// Resets all checkmarks on the active tab's workflow so it can be re-run cleanly.
+    pub fn reset_workflow_checks(&mut self, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        if let Some(wf) = self
+            .tab_meta
+            .get_mut(&tab_id)
+            .and_then(|m| m.workflow.as_mut())
+        {
+            for step in &mut wf.steps {
+                step.done = false;
+            }
+            self.persist_session();
+            cx.notify();
+        }
+    }
+
+    /// Sends a step's command to the active terminal (Paste or Run), marks it done, and focuses the terminal.
+    pub fn execute_workflow_step(
+        &mut self,
+        step_id: WorkflowStepId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
+        let payload = self
+            .tab_meta
+            .get_mut(&tab_id)
+            .and_then(|m| m.workflow.as_mut())
+            .and_then(|wf| {
+                let default_mode = wf.default_mode;
+                wf.steps.iter_mut().find(|s| s.id == step_id).map(|step| {
+                    step.done = true;
+                    let mode = step.effective_mode(default_mode);
+                    (step.command.clone(), mode)
+                })
+            });
+
+        if let Some((Some(cmd), mode)) = payload
+            && let Some(session) = self.tab_sessions.get(&tab_id)
+        {
+            match mode {
+                StepExecutionMode::Paste => session.write_bytes(cmd.as_bytes()),
+                StepExecutionMode::Run => {
+                    let line = format!("{cmd}\r");
+                    session.write_bytes(line.as_bytes());
+                }
+            }
+        }
+
+        self.persist_session();
+        self.focus_tab(tab_id, window, cx);
+        cx.notify();
+    }
+
+    /// Runs or pastes the next unchecked step in the active tab's workflow (`⌘⇧R`).
+    pub fn run_next_workflow_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let step_id = self.active_workflow().and_then(|wf| {
+            wf.next_step_index(true)
+                .or_else(|| wf.next_step_index(false))
+                .map(|idx| wf.steps[idx].id)
+        });
+        if let Some(id) = step_id {
+            self.execute_workflow_step(id, window, cx);
+        }
+    }
+
+    /// Opens the inline "+ Add Step" composer inside the workflow drawer.
+    pub fn start_add_workflow_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
+        // Ensure the active tab has a workflow container even if starting from scratch.
+        if let Some(tab_id) = self.active_tab_id()
+            && let Some(meta) = self.tab_meta.get_mut(&tab_id)
+            && meta.workflow.is_none()
+        {
+            meta.workflow = Some(TabWorkflow {
+                name: "Custom Checklist".to_string(),
+                default_mode: StepExecutionMode::Paste,
+                steps: Vec::new(),
+            });
+        }
+        self.adding_workflow_step = true;
+        self.step_draft_title.clear();
+        self.step_draft_command.clear();
+        self.step_draft_field = WorkflowDraftField::Title;
+        self.pending_step_draft_focus = true;
+        window.focus(&self.step_draft_focus, cx);
+        cx.notify();
+    }
+
+    /// Focuses either the title or command field inside the inline "+ Add Step" composer.
+    pub fn focus_step_draft_field(
+        &mut self,
+        field: WorkflowDraftField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_draft_field = field;
+        window.focus(&self.step_draft_focus, cx);
+        cx.notify();
+    }
+
+    /// Commits the drafted step to the active tab's workflow.
+    pub fn commit_add_workflow_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.adding_workflow_step {
+            return;
+        }
+        let title = self.step_draft_title.trim().to_string();
+        let command = self.step_draft_command.trim().to_string();
+        self.adding_workflow_step = false;
+        self.step_draft_title.clear();
+        self.step_draft_command.clear();
+
+        if !title.is_empty()
+            && let Some(tab_id) = self.active_tab_id()
+            && let Some(wf) = self
+                .tab_meta
+                .get_mut(&tab_id)
+                .and_then(|m| m.workflow.as_mut())
+        {
+            let cmd_opt = (!command.is_empty()).then_some(command);
+            wf.steps.push(WorkflowStep::new(title, cmd_opt, None));
+            self.persist_session();
+        }
+
+        if let Some(tab_id) = self.active_tab_id() {
+            self.focus_tab(tab_id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Cancels adding a new workflow step and returns focus to the active terminal.
+    pub fn cancel_add_workflow_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.adding_workflow_step {
+            self.adding_workflow_step = false;
+            self.step_draft_title.clear();
+            self.step_draft_command.clear();
+            if let Some(tab_id) = self.active_tab_id() {
+                self.focus_tab(tab_id, window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Handles typing, Tab switching between Title/Command, Enter, and Escape in the step composer.
+    pub fn handle_step_draft_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.adding_workflow_step {
+            return;
+        }
+        cx.stop_propagation();
+
+        let ks = &event.keystroke;
+        match ks.key.as_str() {
+            "tab" => {
+                self.step_draft_field = match self.step_draft_field {
+                    WorkflowDraftField::Title => WorkflowDraftField::Command,
+                    WorkflowDraftField::Command => WorkflowDraftField::Title,
+                };
+                cx.notify();
+                return;
+            }
+            "enter" => {
+                if self.step_draft_field == WorkflowDraftField::Title
+                    && !self.step_draft_title.trim().is_empty()
+                    && self.step_draft_command.is_empty()
+                {
+                    // Pressing Enter in Title advances to Command; pressing Enter again commits.
+                    self.step_draft_field = WorkflowDraftField::Command;
+                    cx.notify();
+                } else {
+                    self.commit_add_workflow_step(window, cx);
+                }
+                return;
+            }
+            "escape" => {
+                self.cancel_add_workflow_step(window, cx);
+                return;
+            }
+            "backspace" => {
+                let buf = match self.step_draft_field {
+                    WorkflowDraftField::Title => &mut self.step_draft_title,
+                    WorkflowDraftField::Command => &mut self.step_draft_command,
+                };
+                if ks.modifiers.platform {
+                    buf.clear();
+                } else {
+                    buf.pop();
+                }
+                cx.notify();
+                return;
+            }
+            "space" if !ks.modifiers.platform && !ks.modifiers.control => {
+                let buf = match self.step_draft_field {
+                    WorkflowDraftField::Title => &mut self.step_draft_title,
+                    WorkflowDraftField::Command => &mut self.step_draft_command,
+                };
+                buf.push(' ');
+                cx.notify();
+                return;
+            }
+            "v" if ks.modifiers.platform => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let single_line: String =
+                        text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                    let buf = match self.step_draft_field {
+                        WorkflowDraftField::Title => &mut self.step_draft_title,
+                        WorkflowDraftField::Command => &mut self.step_draft_command,
+                    };
+                    buf.push_str(&single_line);
+                    cx.notify();
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if !ks.modifiers.platform
+            && !ks.modifiers.control
+            && let Some(ch) = ks.key_char.as_deref().filter(|s| !s.is_empty())
+        {
+            let buf = match self.step_draft_field {
+                WorkflowDraftField::Title => &mut self.step_draft_title,
+                WorkflowDraftField::Command => &mut self.step_draft_command,
+            };
+            buf.push_str(ch);
+            cx.notify();
+        }
+    }
+
+    /// Saves the active tab's workflow into the global `workflows.toml` file and reloads templates.
+    pub fn save_active_workflow_as_template(&mut self, cx: &mut Context<Self>) {
+        let Some(template) = self.active_workflow().map(TabWorkflow::to_template) else {
+            return;
+        };
+        match workflows::save_template_to_global(&template) {
+            Ok(_) => {
+                self.workflow_status_notice =
+                    Some(format!("Saved \"{}\" to workflows.toml", template.name));
+                self.reload_workflow_configs(cx);
+            }
+            Err(err) => {
+                self.workflow_config_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Opens the repo `.switchboard/workflows.toml` (when `prefer_repo` and present) or global
+    /// `workflows.toml` in the user's default editor.
+    pub fn open_workflow_config(&mut self, prefer_repo: bool, cx: &mut Context<Self>) {
+        let path = if prefer_repo {
+            self.workflow_repo_path
+                .clone()
+                .or_else(|| self.workflow_global_path.clone())
+        } else {
+            self.workflow_global_path
+                .clone()
+                .or_else(|| workflows::ensure_global_workflows_file().ok())
+        };
+        if let Some(p) = path {
+            workflows::open_config_in_editor(&p);
+            self.workflow_status_notice = Some("Opened config — saves auto-reload".to_string());
+            cx.notify();
+        }
+    }
 }
 
 impl Focusable for SwitchboardWindow {
@@ -1463,6 +1949,10 @@ impl Render for SwitchboardWindow {
         if self.pending_rename_focus {
             self.pending_rename_focus = false;
             window.focus(&self.rename_focus, cx);
+        }
+        if self.pending_step_draft_focus {
+            self.pending_step_draft_focus = false;
+            window.focus(&self.step_draft_focus, cx);
         }
 
         let active_terminal = self
@@ -1536,6 +2026,12 @@ impl Render for SwitchboardWindow {
                 this.persist_session();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleWorkflowDrawer, _window, cx| {
+                this.toggle_workflow_drawer(cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunNextWorkflowStep, window, cx| {
+                this.run_next_workflow_step(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &Quit, _window, cx| {
                 this.refresh_all_cwds_sync();
                 this.persist_session();
@@ -1553,11 +2049,22 @@ impl Render for SwitchboardWindow {
                     .child(render_tab_bar(self, cx))
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
                             .flex_1()
                             .w_full()
                             .min_h_0()
-                            .bg(Theme::terminal_bg())
-                            .when_some(active_terminal, |el, term_view| el.child(term_view)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .min_w_0()
+                                    .bg(Theme::terminal_bg())
+                                    .when_some(active_terminal, |el, term_view| el.child(term_view)),
+                            )
+                            .when(self.workflow_drawer_visible, |el| {
+                                el.child(render_workflow_drawer(self, cx))
+                            }),
                     )
                     .child(render_status_bar(self)),
             )

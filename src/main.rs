@@ -12,7 +12,10 @@ use gpui::{
     px, size,
 };
 
-use crate::actions::{CloseTab, JumpToUnread, NewTab, NewWorkspace, Quit, ToggleSidebar};
+use crate::actions::{
+    CloseTab, JumpToUnread, NewTab, NewWorkspace, Quit, RunNextWorkflowStep, ToggleSidebar,
+    ToggleWorkflowDrawer,
+};
 use crate::ui::SwitchboardWindow;
 
 fn main() {
@@ -35,6 +38,8 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Jump to Latest Alert", JumpToUnread),
                     MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                    MenuItem::action("Toggle Workflow Drawer", ToggleWorkflowDrawer),
+                    MenuItem::action("Run Next Workflow Step", RunNextWorkflowStep),
                 ],
                 disabled: false,
             },

@@ -138,5 +138,4 @@ Planned features next up for Switchboard:
 
 - **Workspace Groups & Identity**: Collapsible named sidebar sections and custom workspace color/icon picker.
 - **Per-Tab Workflow & Checklist Drawer (`⌘⇧L`)**: Collapsible right-hand rail per tab with checkable & runnable steps, Paste Only vs. Run Immediately modes, `⌘⇧R` run-next-step, tab progress pills, and reusable templates (`templates.json`).
-- **Live Context Badges (Ports)**: Background detection of active listening TCP ports (`:3000`, `:8080`) per workspace.
 - **Command Palette & Preferences**: Fuzzy workspace/tab/template switcher, `preferences.json` UI (font, theme, default shell), `⌘+Click` URL opening, and busy-tab close confirmation.

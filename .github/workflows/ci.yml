@@ -46,3 +46,50 @@ jobs:
 
       - name: Build macOS app bundle
         run: ./Scripts/bundle-macos.sh
+
+  build-and-test-fedora:
+    name: Build & Test (Fedora Linux)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+
+    steps:
+      - name: Install Fedora system dependencies
+        run: |
+          dnf install -y \
+            git \
+            curl \
+            gcc \
+            gcc-c++ \
+            pkg-config \
+            cmake \
+            wayland-devel \
+            libxkbcommon-devel \
+            libxkbcommon-x11-devel \
+            libX11-devel \
+            libxcb-devel \
+            fontconfig-devel \
+            freetype-devel \
+            vulkan-loader-devel \
+            dbus-devel \
+            openssl-devel
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (warnings non-blocking)
+        run: cargo clippy --all-targets --locked
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked

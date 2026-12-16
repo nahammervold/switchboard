@@ -22,8 +22,12 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
         })
         .unwrap_or_default();
 
-    // When the sidebar is hidden, add left padding so the first control clears macOS traffic lights.
-    let left_pad = if app.sidebar_visible { px(10.0) } else { px(78.0) };
+    // When the sidebar is hidden on macOS, add left padding so the first control clears traffic lights.
+    let left_pad = if cfg!(target_os = "macos") && !app.sidebar_visible {
+        px(78.0)
+    } else {
+        px(10.0)
+    };
 
     div()
         .id("terminal-tab-bar")
@@ -252,7 +256,10 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                         .text_color(Theme::text_secondary())
                         .cursor_pointer()
                         .hover(|s| s.bg(Theme::surface_active()).text_color(Theme::text_primary()))
-                        .tooltip(Tooltip::with_shortcut("New Tab", "⌘T"))
+                        .tooltip(Tooltip::with_shortcut(
+                            "New Tab",
+                            crate::actions::shortcuts::NEW_TAB,
+                        ))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -300,7 +307,10 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                     s.bg(Theme::surface_active())
                         .text_color(Theme::text_primary())
                 })
-                .tooltip(Tooltip::with_shortcut("Command Palette", "⌘P"))
+                .tooltip(Tooltip::with_shortcut(
+                    "Command Palette",
+                    crate::actions::shortcuts::COMMAND_PALETTE,
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -336,7 +346,10 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                     s.bg(Theme::surface_active())
                         .text_color(Theme::text_primary())
                 })
-                .tooltip(Tooltip::with_shortcut("Workflow Checklist", "⌘⇧L"))
+                .tooltip(Tooltip::with_shortcut(
+                    "Workflow Checklist",
+                    crate::actions::shortcuts::TOGGLE_WORKFLOW_DRAWER,
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _window, cx| {
@@ -372,7 +385,10 @@ pub fn render_tab_bar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                     s.bg(Theme::surface_active())
                         .text_color(Theme::text_primary())
                 })
-                .tooltip(Tooltip::with_shortcut("Preferences", "⌘,"))
+                .tooltip(Tooltip::with_shortcut(
+                    "Preferences",
+                    crate::actions::shortcuts::PREFERENCES,
+                ))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {

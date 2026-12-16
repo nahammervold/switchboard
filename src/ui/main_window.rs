@@ -914,7 +914,7 @@ impl SwitchboardWindow {
                 self.cancel_rename(window, cx);
                 return;
             }
-            "a" if ks.modifiers.platform => {
+            "a" if ks.modifiers.secondary(cx) => {
                 self.rename_selected_all = !self.rename_buffer.is_empty();
                 cx.notify();
                 return;
@@ -927,7 +927,7 @@ impl SwitchboardWindow {
                 return;
             }
             "backspace" => {
-                if self.rename_selected_all || ks.modifiers.platform {
+                if self.rename_selected_all || ks.modifiers.secondary(cx) {
                     self.rename_buffer.clear();
                     self.rename_selected_all = false;
                 } else {
@@ -945,7 +945,7 @@ impl SwitchboardWindow {
                 cx.notify();
                 return;
             }
-            "v" if ks.modifiers.platform => {
+            "v" if ks.modifiers.secondary(cx) => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let single_line: String =
                         text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
@@ -1573,7 +1573,7 @@ impl SwitchboardWindow {
                 return;
             }
             "backspace" => {
-                if ks.modifiers.platform {
+                if ks.modifiers.secondary(cx) {
                     self.palette_query.clear();
                 } else {
                     self.palette_query.pop();
@@ -1588,7 +1588,7 @@ impl SwitchboardWindow {
                 cx.notify();
                 return;
             }
-            "v" if ks.modifiers.platform => {
+            "v" if ks.modifiers.secondary(cx) => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let single_line: String =
                         text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
@@ -1759,7 +1759,7 @@ impl SwitchboardWindow {
                     PreferencesField::FontFamily => &mut self.preferences.font_family,
                     PreferencesField::DefaultShell => &mut self.preferences.default_shell,
                 };
-                if ks.modifiers.platform {
+                if ks.modifiers.secondary(cx) {
                     buf.clear();
                 } else {
                     buf.pop();
@@ -1774,7 +1774,7 @@ impl SwitchboardWindow {
                 buf.push(' ');
                 modified = true;
             }
-            "v" if ks.modifiers.platform => {
+            "v" if ks.modifiers.secondary(cx) => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let single_line: String =
                         text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
@@ -2373,7 +2373,7 @@ impl SwitchboardWindow {
                     WorkflowDraftField::Title => &mut self.step_draft_title,
                     WorkflowDraftField::Command => &mut self.step_draft_command,
                 };
-                if ks.modifiers.platform {
+                if ks.modifiers.secondary(cx) {
                     buf.clear();
                 } else {
                     buf.pop();
@@ -2390,7 +2390,7 @@ impl SwitchboardWindow {
                 cx.notify();
                 return;
             }
-            "v" if ks.modifiers.platform => {
+            "v" if ks.modifiers.secondary(cx) => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                     let single_line: String =
                         text.chars().filter(|c| *c != '\n' && *c != '\r').collect();

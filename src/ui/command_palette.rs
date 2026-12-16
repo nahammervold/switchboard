@@ -171,33 +171,46 @@ pub fn build_palette_items(app: &SwitchboardWindow, query: &str) -> Vec<PaletteI
     }
 
     // 4. Built-in quick actions.
+    use crate::actions::shortcuts;
     let actions = [
-        ("New Workspace", Some("⌘N"), PaletteAction::NewWorkspace),
-        ("New Terminal Tab", Some("⌘T"), PaletteAction::NewTab),
+        (
+            "New Workspace",
+            Some(shortcuts::NEW_WORKSPACE),
+            PaletteAction::NewWorkspace,
+        ),
+        (
+            "New Terminal Tab",
+            Some(shortcuts::NEW_TAB),
+            PaletteAction::NewTab,
+        ),
         (
             "Open Preferences",
-            Some("⌘,"),
+            Some(shortcuts::PREFERENCES),
             PaletteAction::OpenPreferences,
         ),
-        ("Toggle Sidebar", Some("⌘B"), PaletteAction::ToggleSidebar),
+        (
+            "Toggle Sidebar",
+            Some(shortcuts::TOGGLE_SIDEBAR),
+            PaletteAction::ToggleSidebar,
+        ),
         (
             "Toggle Workflow Drawer",
-            Some("⌘⇧L"),
+            Some(shortcuts::TOGGLE_WORKFLOW_DRAWER),
             PaletteAction::ToggleWorkflowDrawer,
         ),
         (
             "Run Next Workflow Step",
-            Some("⌘⇧R"),
+            Some(shortcuts::RUN_NEXT_WORKFLOW_STEP),
             PaletteAction::RunNextWorkflowStep,
         ),
         (
             "Jump to Latest Alert",
-            Some("⌘⇧U"),
+            Some(shortcuts::JUMP_TO_UNREAD),
             PaletteAction::JumpToUnread,
         ),
         (
             "Clear Terminal Scrollback",
-            Some("⌘K"),
+            Some(shortcuts::CLEAR_SCROLLBACK),
             PaletteAction::ClearScrollback,
         ),
     ];
@@ -443,7 +456,7 @@ pub fn render_command_palette(
                         .text_xs()
                         .text_color(Theme::text_muted())
                         .child("↑↓ navigate · ↵ select · esc close")
-                        .child("⌘P"),
+                        .child(crate::actions::shortcuts::COMMAND_PALETTE),
                 ),
         )
 }

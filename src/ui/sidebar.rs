@@ -132,13 +132,20 @@ pub fn render_sidebar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
         .pb(px(10.0))
         .child(
             // Top titlebar strip beside macOS traffic lights — dragging here moves the window.
+            // On Linux/other desktops the OS renders its own titlebar, so use compact top padding.
             div()
                 .id("sidebar-window-drag-area")
                 .w_full()
-                .h(px(38.0))
+                .h(if cfg!(target_os = "macos") {
+                    px(38.0)
+                } else {
+                    px(12.0)
+                })
                 .flex_shrink_0()
-                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                    window.start_window_move();
+                .when(cfg!(target_os = "macos"), |el| {
+                    el.on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    })
                 }),
         )
         .child(
@@ -212,7 +219,10 @@ pub fn render_sidebar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                                     s.bg(Theme::surface_active())
                                         .text_color(Theme::text_primary())
                                 })
-                                .tooltip(Tooltip::with_shortcut("New Workspace", "⌘N"))
+                                .tooltip(Tooltip::with_shortcut(
+                                    "New Workspace",
+                                    crate::actions::shortcuts::NEW_WORKSPACE,
+                                ))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
@@ -261,7 +271,10 @@ pub fn render_sidebar(app: &SwitchboardWindow, cx: &mut Context<SwitchboardWindo
                                 this.create_workspace(None, window, cx);
                             }),
                         )
-                        .child("+ New Workspace   ⌘N"),
+                        .child(format!(
+                            "+ New Workspace   {}",
+                            crate::actions::shortcuts::NEW_WORKSPACE
+                        )),
                 ),
         )
 }
@@ -437,7 +450,7 @@ fn render_workspace_row(
     let git_status = app.workspace_git.get(&ws_id).cloned();
 
     let shortcut_hint = if idx < 9 {
-        format!("⌘{}", idx + 1)
+        crate::actions::shortcuts::workspace_number(idx + 1)
     } else {
         String::new()
     };

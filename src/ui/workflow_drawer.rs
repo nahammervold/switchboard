@@ -138,7 +138,10 @@ pub fn render_workflow_drawer(
                                     s.bg(Theme::surface_active())
                                         .text_color(Theme::text_primary())
                                 })
-                                .tooltip(Tooltip::with_shortcut("Hide Workflow Drawer", "⌘⇧L"))
+                                .tooltip(Tooltip::with_shortcut(
+                                    "Hide Workflow Drawer",
+                                    crate::actions::shortcuts::TOGGLE_WORKFLOW_DRAWER,
+                                ))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -369,14 +372,20 @@ fn render_active_workflow_section(
                             .text_color(Theme::text_primary())
                             .cursor_pointer()
                             .hover(|s| s.bg(Theme::surface_hover()))
-                            .tooltip(Tooltip::with_shortcut("Execute next unchecked step", "⌘⇧R"))
+                            .tooltip(Tooltip::with_shortcut(
+                                "Execute next unchecked step",
+                                crate::actions::shortcuts::RUN_NEXT_WORKFLOW_STEP,
+                            ))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     this.run_next_workflow_step(window, cx);
                                 }),
                             )
-                            .child("▸ Run Next Step   ⌘⇧R"),
+                            .child(format!(
+                                "▸ Run Next Step   {}",
+                                crate::actions::shortcuts::RUN_NEXT_WORKFLOW_STEP
+                            )),
                     )
                 })
                 .child(

@@ -60,6 +60,7 @@ Switchboard enforces one simple layout rule: **workspaces in the sidebar, tabs a
 
 - **Rust** (Edition 2024 / `cargo`)
 - **macOS**: Xcode Command Line Tools (GPUI uses Metal with runtime shaders enabled)
+- **Linux (Fedora)**: Wayland/X11, `libxkbcommon`, `fontconfig`, `freetype`, `vulkan-loader`, `dbus`, and `openssl` dev headers (auto-installed by `./Scripts/install-linux.sh`)
 
 ### Run in Development
 
@@ -80,6 +81,17 @@ open Switchboard.app
 ./Scripts/bundle-macos.sh release
 open Switchboard.app
 ```
+
+### Build & Install on Fedora / Linux
+
+`Scripts/install-linux.sh` is idempotent: it installs missing Fedora `dnf` build dependencies, compiles Switchboard in release mode, and installs the binary + `.desktop` launcher into `~/.local`:
+
+```bash
+./Scripts/install-linux.sh
+switchboard
+```
+
+On Linux, shortcuts use `Ctrl+Shift+*` (e.g. `Ctrl+Shift+T` new tab, `Ctrl+Shift+W` close tab, `Ctrl+Shift+C`/`V` copy/paste, `Ctrl+Shift+P` command palette, `Alt+1`–`Alt+9` switch workspace, and `Ctrl+Click` to open URLs).
 
 ### Optional: Zsh Shell Integration
 

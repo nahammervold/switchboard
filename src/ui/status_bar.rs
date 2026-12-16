@@ -110,9 +110,12 @@ pub fn render_status_bar(app: &SwitchboardWindow) -> impl IntoElement {
                         div()
                             .text_color(Theme::alert())
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(format!("● {unread_count} alert (⌘⇧U)")),
+                            .child(format!(
+                                "● {unread_count} alert ({})",
+                                crate::actions::shortcuts::JUMP_TO_UNREAD
+                            )),
                     )
                 })
-                .child("⌘P palette · ⌘, prefs · ⌘T tab · ⌘W close · ⌘B sidebar"),
+                .child(crate::actions::shortcuts::STATUS_BAR_HINTS),
         )
 }

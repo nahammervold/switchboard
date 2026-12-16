@@ -32,7 +32,20 @@ pub fn render_preferences_modal(
     cx: &mut Context<SwitchboardWindow>,
 ) -> impl IntoElement {
     let prefs = &app.preferences;
+    #[cfg(target_os = "macos")]
     let font_presets = ["", "SF Mono", "Menlo", "JetBrains Mono", "Fira Code"];
+    #[cfg(not(target_os = "macos"))]
+    let font_presets = [
+        "",
+        "JetBrains Mono",
+        "Fira Code",
+        "DejaVu Sans Mono",
+        "Adwaita Mono",
+    ];
+    #[cfg(target_os = "macos")]
+    let default_font_placeholder = "Default monospace (Menlo)";
+    #[cfg(not(target_os = "macos"))]
+    let default_font_placeholder = "Default monospace (DejaVu Sans Mono)";
     let shell_presets = ["", "/bin/zsh", "/bin/bash"];
     let path_label = preferences_file_path()
         .map(|p| p.display().to_string())
@@ -97,7 +110,7 @@ pub fn render_preferences_modal(
                                     div()
                                         .text_xs()
                                         .text_color(Theme::text_muted())
-                                        .child("⌘,"),
+                                        .child(crate::actions::shortcuts::PREFERENCES),
                                 ),
                         )
                         .child(
@@ -244,7 +257,7 @@ pub fn render_preferences_modal(
                                                 )
                                                 .child(render_input_value(
                                                     &prefs.font_family,
-                                                    "Default monospace (Menlo)",
+                                                    default_font_placeholder,
                                                     app.preferences_field
                                                         == Some(PreferencesField::FontFamily),
                                                 )),

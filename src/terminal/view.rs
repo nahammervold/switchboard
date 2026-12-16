@@ -148,8 +148,8 @@ impl TerminalView {
         if event.button == MouseButton::Left {
             let (col, row, side) = self.mouse_to_cell(event.position);
 
-            // Cmd+Click opens any http(s) URL under the cursor in the default browser.
-            if event.modifiers.platform {
+            // Cmd+Click (macOS) or Ctrl+Click (Linux/Windows) opens any http(s) URL under the cursor.
+            if event.modifiers.secondary(cx) {
                 if let Some(url) = self.session.url_at_cell(col, row) {
                     open_external_url(&url);
                     return;

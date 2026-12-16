@@ -7,11 +7,11 @@ mod terminal;
 mod theme;
 mod ui;
 
-use gpui::{
-    App, AppContext, Bounds, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, point,
-    px, size,
-};
+use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+#[cfg(target_os = "macos")]
+use gpui::{Menu, MenuItem, point};
 
+#[cfg(target_os = "macos")]
 use crate::actions::{
     CloseTab, JumpToUnread, NewTab, NewWorkspace, Quit, RunNextWorkflowStep, ToggleCommandPalette,
     TogglePreferences, ToggleSidebar, ToggleWorkflowDrawer,
@@ -23,6 +23,7 @@ fn main() {
         actions::register_keybindings(cx);
 
         // Native macOS menu bar items.
+        #[cfg(target_os = "macos")]
         cx.set_menus(vec![
             Menu {
                 name: "Switchboard".into(),
@@ -52,6 +53,8 @@ fn main() {
         ]);
 
         let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
+
+        #[cfg(target_os = "macos")]
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -60,6 +63,22 @@ fn main() {
                 traffic_light_position: Some(point(px(12.0), px(12.0))),
             }),
             app_owns_titlebar_drag: true,
+            focus: true,
+            show: true,
+            ..Default::default()
+        };
+
+        // On Linux/other desktops, use native OS window decorations so Wayland/X11
+        // compositors render standard titlebar, drag, and minimize/maximize/close controls.
+        #[cfg(not(target_os = "macos"))]
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Switchboard".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            app_owns_titlebar_drag: false,
             focus: true,
             show: true,
             ..Default::default()

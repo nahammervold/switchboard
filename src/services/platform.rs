@@ -47,34 +47,62 @@ pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
 /// Inspects the OS process tree once and returns a map of `shell_pid -> resume_command`
 /// for any shell currently running an interactive coding agent CLI (`agy`, `claude`,
 /// `codex`, or `gemini`).
+///
+/// For `agy` processes, also resolves each process's active conversation ID from its open
+/// `.../presence/<id>.lock` file so multiple `agy` sessions in the same directory resume
+/// their own distinct conversations instead of all running `agy --continue`.
 #[cfg(unix)]
 pub fn active_agent_resume_commands(shell_pids: &[u32]) -> HashMap<u32, String> {
     use std::process::Command;
 
-    let mut result = HashMap::new();
     if shell_pids.is_empty() {
-        return result;
+        return HashMap::new();
     }
 
     let Ok(output) = Command::new("ps")
         .args(["-axo", "pid=,ppid=,args="])
         .output()
     else {
-        return result;
+        return HashMap::new();
     };
     if !output.status.success() {
-        return result;
+        return HashMap::new();
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut children_by_ppid: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+    let matches = find_agent_processes_in_ps(shell_pids, &stdout);
+    let agy_pids: Vec<u32> = matches
+        .iter()
+        .filter(|m| m.agent_name == "agy")
+        .map(|m| m.agent_pid)
+        .collect();
+    let agy_conv_ids = active_agy_conversation_ids(&agy_pids);
 
-    for line in stdout.lines() {
+    resolve_agent_resume_commands(&matches, &agy_conv_ids)
+}
+
+#[cfg(unix)]
+struct MatchedAgentProcess<'a> {
+    shell_pid: u32,
+    agent_pid: u32,
+    agent_name: &'static str,
+    raw_args: &'a str,
+}
+
+#[cfg(unix)]
+fn find_agent_processes_in_ps<'a>(
+    shell_pids: &[u32],
+    ps_output: &'a str,
+) -> Vec<MatchedAgentProcess<'a>> {
+    let mut children_by_ppid: HashMap<u32, Vec<(u32, &'a str)>> = HashMap::new();
+
+    for line in ps_output.lines() {
         if let Some((pid, ppid, args)) = parse_ps_line(line) {
             children_by_ppid.entry(ppid).or_default().push((pid, args));
         }
     }
 
+    let mut matches = Vec::new();
     for &shell_pid in shell_pids {
         let mut queue = VecDeque::new();
         queue.push_back(shell_pid);
@@ -85,20 +113,146 @@ pub fn active_agent_resume_commands(shell_pids: &[u32]) -> HashMap<u32, String> 
             };
             let mut found = None;
             for &(child_pid, args) in children {
-                if let Some(cmd) = build_agent_resume_command(args) {
-                    found = Some(cmd);
+                let tokens: Vec<&str> = args.split_whitespace().collect();
+                if let Some((agent_name, _)) = identify_agent(&tokens)
+                    && build_agent_resume_command(args).is_some()
+                {
+                    found = Some(MatchedAgentProcess {
+                        shell_pid,
+                        agent_pid: child_pid,
+                        agent_name,
+                        raw_args: args,
+                    });
                     break;
                 }
                 queue.push_back(child_pid);
             }
-            if let Some(cmd) = found {
-                result.insert(shell_pid, cmd);
+            if let Some(matched) = found {
+                matches.push(matched);
                 break;
             }
         }
     }
 
+    matches
+}
+
+#[cfg(unix)]
+fn resolve_agent_resume_commands(
+    matches: &[MatchedAgentProcess<'_>],
+    agy_conv_ids: &HashMap<u32, String>,
+) -> HashMap<u32, String> {
+    let mut result = HashMap::new();
+    for m in matches {
+        let conv_id = if m.agent_name == "agy" {
+            agy_conv_ids.get(&m.agent_pid).map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(cmd) = build_agent_resume_command_with_conversation(m.raw_args, conv_id) {
+            result.insert(m.shell_pid, cmd);
+        }
+    }
     result
+}
+
+/// Extracts an `agy` conversation ID from an open file path matching
+/// `.../*antigravity*/presence/<conversation-id>.lock`.
+#[cfg(unix)]
+fn extract_agy_conversation_id_from_path(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let file_name = p.file_name()?.to_str()?;
+    let id = file_name.strip_suffix(".lock")?;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let parent = p.parent()?;
+    if parent.file_name().and_then(|s| s.to_str()) != Some("presence") {
+        return None;
+    }
+    let grandparent = parent.parent()?.file_name()?.to_str()?;
+    if !grandparent.contains("antigravity") {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+/// Parses `lsof -nP -Fn -p <pids>` output and maps each `agy` PID to its active
+/// conversation ID from `.../presence/<id>.lock`.
+#[cfg(unix)]
+pub(crate) fn parse_agy_conversation_ids_from_lsof(lsof_output: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    let mut current_pid: Option<u32> = None;
+
+    for line in lsof_output.lines() {
+        if let Some(pid_str) = line.strip_prefix('p') {
+            current_pid = pid_str.parse::<u32>().ok();
+        } else if let (Some(pid), Some(path)) = (current_pid, line.strip_prefix('n'))
+            && let Some(conv_id) = extract_agy_conversation_id_from_path(path)
+        {
+            map.insert(pid, conv_id);
+        }
+    }
+
+    map
+}
+
+#[cfg(target_os = "macos")]
+fn active_agy_conversation_ids(agy_pids: &[u32]) -> HashMap<u32, String> {
+    use std::process::Command;
+
+    if agy_pids.is_empty() {
+        return HashMap::new();
+    }
+
+    let pid_arg = agy_pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let Ok(output) = Command::new("lsof")
+        .args(["-nP", "-Fn", "-p", &pid_arg])
+        .output()
+    else {
+        return HashMap::new();
+    };
+    if !output.status.success() && output.stdout.is_empty() {
+        return HashMap::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_agy_conversation_ids_from_lsof(&stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn active_agy_conversation_ids(agy_pids: &[u32]) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    for &pid in agy_pids {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path())
+                && let Some(conv_id) = target
+                    .to_str()
+                    .and_then(extract_agy_conversation_id_from_path)
+            {
+                map.insert(pid, conv_id);
+                break;
+            }
+        }
+    }
+    map
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn active_agy_conversation_ids(_agy_pids: &[u32]) -> HashMap<u32, String> {
+    HashMap::new()
 }
 
 #[cfg(not(unix))]
@@ -185,6 +339,15 @@ fn parse_ps_line(line: &str) -> Option<(u32, u32, &str)> {
 /// Given a raw process command line, returns a shell command that will resume the
 /// interactive agent session if the process is a supported coding agent CLI.
 pub fn build_agent_resume_command(raw_args: &str) -> Option<String> {
+    build_agent_resume_command_with_conversation(raw_args, None)
+}
+
+/// Variant of [`build_agent_resume_command`] that pins `agy` to an explicit
+/// `conversation_id` when known from the running process's open presence lock.
+pub(crate) fn build_agent_resume_command_with_conversation(
+    raw_args: &str,
+    conversation_id: Option<&str>,
+) -> Option<String> {
     let tokens: Vec<&str> = raw_args.split_whitespace().collect();
     if tokens.is_empty() {
         return None;
@@ -194,7 +357,7 @@ pub fn build_agent_resume_command(raw_args: &str) -> Option<String> {
     let args = &tokens[arg_start..];
 
     match agent_name {
-        "agy" => build_agy_resume(args),
+        "agy" => build_agy_resume(args, conversation_id),
         "claude" => build_claude_resume(args),
         "codex" => build_codex_resume(args),
         "gemini" => build_gemini_resume(args),
@@ -241,7 +404,7 @@ fn basename(token: &str) -> &str {
         .unwrap_or(token)
 }
 
-fn build_agy_resume(args: &[&str]) -> Option<String> {
+fn build_agy_resume(args: &[&str], conversation_id: Option<&str>) -> Option<String> {
     const NON_INTERACTIVE_SUBCOMMANDS: &[&str] = &[
         "acp",
         "agent",
@@ -289,7 +452,24 @@ fn build_agy_resume(args: &[&str]) -> Option<String> {
             i += 1;
             continue;
         }
-        if matches!(arg, "-c" | "--continue" | "-r" | "--resume" | "--conversation")
+        if conversation_id.is_some() {
+            // Strip any prior resume/continue flags so we pin to the live conversation ID.
+            if matches!(arg, "-c" | "--continue")
+                || arg.starts_with("--resume=")
+                || arg.starts_with("--conversation=")
+            {
+                i += 1;
+                continue;
+            }
+            if matches!(arg, "-r" | "--resume" | "--conversation") {
+                i += if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+        } else if matches!(arg, "-c" | "--continue" | "-r" | "--resume" | "--conversation")
             || arg.starts_with("--resume=")
             || arg.starts_with("--conversation=")
         {
@@ -301,7 +481,10 @@ fn build_agy_resume(args: &[&str]) -> Option<String> {
 
     let mut out = vec!["agy".to_string()];
     out.extend(filtered.into_iter().map(shell_escape));
-    if !has_resume {
+    if let Some(conv_id) = conversation_id {
+        out.push("--conversation".to_string());
+        out.push(shell_escape(conv_id));
+    } else if !has_resume {
         out.push("--continue".to_string());
     }
     Some(out.join(" "))
@@ -454,6 +637,74 @@ mod tests {
             Some("codex resume --last".to_string())
         );
         assert_eq!(build_agent_resume_command("zsh -l"), None);
+    }
+
+    #[test]
+    fn pins_agy_resume_to_live_conversation_id() {
+        assert_eq!(
+            build_agent_resume_command_with_conversation("agy", Some("conv-aaa")),
+            Some("agy --conversation conv-aaa".to_string())
+        );
+        assert_eq!(
+            build_agent_resume_command_with_conversation(
+                "agy --dangerously-skip-permissions --continue",
+                Some("conv-bbb")
+            ),
+            Some("agy --dangerously-skip-permissions --conversation conv-bbb".to_string())
+        );
+        // If user switched conversations in-session, replace the stale --resume/--conversation flag.
+        assert_eq!(
+            build_agent_resume_command_with_conversation(
+                "agy --resume old-conv --model pro",
+                Some("new-conv")
+            ),
+            Some("agy --model pro --conversation new-conv".to_string())
+        );
+        assert_eq!(
+            build_agent_resume_command_with_conversation(
+                "agy --conversation=old-conv -c",
+                Some("new-conv")
+            ),
+            Some("agy --conversation new-conv".to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parses_agy_conversation_ids_from_lsof_and_resolves_multiple_sessions() {
+        let ps = "\
+  100     1 /bin/zsh -l
+  200   100 agy
+  300     1 /bin/zsh -l
+  400   300 agy --dangerously-skip-permissions
+";
+        let lsof = "\
+p200
+n/Users/nick/.gemini/antigravity-cli/presence/11111111-2222-3333-4444-555555555555.lock
+n/Users/nick/.gemini/antigravity-cli/history.jsonl
+p400
+n/Users/nick/.gemini/antigravity-cli/presence/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.lock
+";
+        let conv_ids = parse_agy_conversation_ids_from_lsof(lsof);
+        assert_eq!(
+            conv_ids.get(&200).map(String::as_str),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            conv_ids.get(&400).map(String::as_str),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+
+        let matches = find_agent_processes_in_ps(&[100, 300], ps);
+        let resolved = resolve_agent_resume_commands(&matches, &conv_ids);
+        assert_eq!(
+            resolved.get(&100).map(String::as_str),
+            Some("agy --conversation 11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            resolved.get(&300).map(String::as_str),
+            Some("agy --dangerously-skip-permissions --conversation aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
     }
 
     #[cfg(unix)]

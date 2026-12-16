@@ -9,6 +9,7 @@
 //!    selection highlight ranges, and cursor position — then paint each row in a
 //!    single GPU `shape_line` call with batched `TextRun` spans.
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -18,11 +19,10 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::CursorShape;
 use gpui::{
-    Bounds, ClipboardItem, Context, ElementId, FocusHandle, Focusable, Font, FontFeatures,
-    FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollDelta,
-    ScrollEvent, SharedString, Styled, TextAlign, TextRun, UnderlineStyle, Window, canvas, div,
-    fill, point, px, size,
+    Bounds, ClipboardItem, Context, ElementId, ExternalPaths, FocusHandle, Focusable, Font,
+    FontFeatures, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
+    ScrollDelta, ScrollEvent, SharedString, Styled, TextAlign, TextRun, UnderlineStyle, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::actions::{ClearScrollback, CopySelection, PasteClipboard};
@@ -251,6 +251,23 @@ impl TerminalView {
         self.session.clear_scrollback();
         cx.notify();
     }
+
+    /// Handles files or photos dragged from the OS (Finder / file manager) onto the terminal,
+    /// pasting their shell-escaped paths via bracketed paste so shells and CLI agents receive them.
+    fn handle_external_paths_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let formatted = format_dropped_paths(paths.paths());
+        if formatted.is_empty() {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        self.session.paste_text(&formatted);
+        cx.notify();
+    }
 }
 
 impl Focusable for TerminalView {
@@ -306,6 +323,10 @@ impl Render for TerminalView {
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.border_2().border_color(Theme::accent())
+            })
+            .on_drop(cx.listener(Self::handle_external_paths_drop))
             .child(
                 canvas(
                     // Prepaint: measure cell dimensions & sync terminal grid size.
@@ -653,6 +674,29 @@ fn default_mono_font() -> &'static str {
     }
 }
 
+/// Formats OS-dropped file paths into a space-separated, shell-safe string
+/// suitable for pasting into a shell or interactive CLI agent.
+fn format_dropped_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .filter_map(|p| p.to_str())
+        .filter(|s| !s.is_empty())
+        .map(escape_dropped_path)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn escape_dropped_path(path: &str) -> String {
+    let safe = path.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@')
+    });
+    if safe {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
 /// Opens an `http://` or `https://` URL in the OS default browser.
 fn open_external_url(url: &str) {
     #[cfg(target_os = "macos")]
@@ -660,4 +704,25 @@ fn open_external_url(url: &str) {
 
     #[cfg(target_os = "linux")]
     let _ = Command::new("xdg-open").arg(url).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_dropped_paths_with_shell_escaping() {
+        assert_eq!(format_dropped_paths(&[]), "");
+        assert_eq!(
+            format_dropped_paths(&[PathBuf::from("/Users/nick/Downloads/kiki-penguin.png")]),
+            "/Users/nick/Downloads/kiki-penguin.png"
+        );
+        assert_eq!(
+            format_dropped_paths(&[
+                PathBuf::from("/Users/nick/My Photos/kiki's hat.png"),
+                PathBuf::from("/tmp/plain.jpg"),
+            ]),
+            "'/Users/nick/My Photos/kiki'\\''s hat.png' /tmp/plain.jpg"
+        );
+    }
 }
